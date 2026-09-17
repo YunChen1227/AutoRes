@@ -365,6 +365,8 @@ async def upload_run(
     prefill_cmd: str = Form(""),
     decode_cmd: str = Form(""),
     router_cmd: str = Form(""),
+    prefill_instances: str = Form("1"),
+    decode_instances: str = Form("1"),
 ):
     """手工上传一次测试结果入库。
 
@@ -405,6 +407,8 @@ async def upload_run(
             prefill_text=prefill_cmd,
             decode_text=decode_cmd,
             router_text=router_cmd,
+            prefill_instances=prefill_instances,
+            decode_instances=decode_instances,
             benchmark_kind=benchmark_kind,
             config_bytes=config_bytes,
         )

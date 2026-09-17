@@ -4,8 +4,9 @@
 卡数公式（2026-08，与 autores/server/report/hardware.py 注释一致）：
   vLLM   : gpus = tp × pp × dp（EP/DCP 不额外占卡）
   SGLang : 未开 dp_attention → tp × pp × dp；开启 dp_attention → tp × pp
-  PD 分离: 分别在 prefill / decode 命令上按上式各算一套，总卡数 = 两者之和
-           （router 不计）
+  PD 分离: 分别在 prefill / decode 命令上按上式各算一套「单实例卡数」，再乘以
+           各自的实例台数（默认各 1 台），总卡数 = prefill 合计 + decode 合计
+           （router 不计）。机器台数仍由 hardware.machines_of(总卡数) 折算，无需改动。
 
 并行度默认值（param_map.py 静态默认 tp=pp=dp=1）在算卡数前回填，
 确保"命令里没写 tp"与"写了 tp=1"得到相同卡数——与 design.md D-默认值 一致。
@@ -59,10 +60,19 @@ def annotate_gpu_count(framework: str, params: dict, extra: dict | None = None) 
     return count
 
 
-def annotate_pd_gpu_counts(framework: str, prefill_params: dict, decode_params: dict) -> tuple[int, int, int]:
+def annotate_pd_gpu_counts(framework: str, prefill_params: dict, decode_params: dict,
+                           prefill_instances: int = 1,
+                           decode_instances: int = 1) -> tuple[int, int, int]:
     """
     PD 分离：分别回填并计算 prefill / decode 卡数，返回 (prefill, decode, total)。
+
+    prefill_instances / decode_instances 是各角色部署的实例台数（默认各 1，
+    与"命令里没写就当 1 个 P、1 个 D"的老行为一致）。返回的 prefill / decode 卡数
+    是**该角色全部实例的合计**（单实例卡数 × 实例数），total = 两者之和。
+    机器台数由上层 hardware.machines_of(total) 直接按 total 折算，无需改动。
     """
-    pf = annotate_gpu_count(framework, prefill_params)
-    dc = annotate_gpu_count(framework, decode_params)
+    np_ = _as_int(prefill_instances)
+    nd_ = _as_int(decode_instances)
+    pf = annotate_gpu_count(framework, prefill_params) * np_
+    dc = annotate_gpu_count(framework, decode_params) * nd_
     return pf, dc, pf + dc

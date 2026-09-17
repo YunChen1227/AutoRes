@@ -77,6 +77,8 @@ def build_metadata(
         out["gpu_count"] = pd.get("gpu_count", out["gpu_count"])
         out["prefill_gpu_count"] = pd.get("prefill_gpu_count")
         out["decode_gpu_count"] = pd.get("decode_gpu_count")
+        out["prefill_instances"] = pd.get("prefill_instances")
+        out["decode_instances"] = pd.get("decode_instances")
     return out
 
 

@@ -177,9 +177,19 @@
               placeholder="sglang: python -m sglang.launch_server --disaggregation-mode prefill --tp-size 16 ...&#10;vllm : vllm serve ... --kv-transfer-config '{&quot;kv_connector&quot;:&quot;NixlConnector&quot;,&quot;kv_role&quot;:&quot;kv_producer&quot;}'"></textarea>
           </div>
           <div class="field">
+            <label>Prefill 实例台数 <span class="muted">(P 数量，默认 1)</span></label>
+            <input type="number" name="prefill_instances" id="prefill_instances"
+                   min="1" step="1" value="1" style="max-width:120px">
+          </div>
+          <div class="field">
             <label>Decode 启动命令 <span class="req">*</span></label>
             <textarea name="decode_cmd" id="decode_cmd"
               placeholder="sglang: python -m sglang.launch_server --disaggregation-mode decode --tp-size 16 ...&#10;vllm : vllm serve ... --kv-transfer-config '{&quot;kv_connector&quot;:&quot;NixlConnector&quot;,&quot;kv_role&quot;:&quot;kv_consumer&quot;}'"></textarea>
+          </div>
+          <div class="field">
+            <label>Decode 实例台数 <span class="muted">(D 数量，默认 1)</span></label>
+            <input type="number" name="decode_instances" id="decode_instances"
+                   min="1" step="1" value="1" style="max-width:120px">
           </div>
           <div class="field">
             <label>Router / Proxy 启动命令 <span class="muted">(可选，含轮询策略)</span></label>
@@ -514,6 +524,9 @@
     if (d.deployment_mode === "pd_disagg" && d.pd) {
       const pd = d.pd;
       html += '<div class="kv">传输后端：<b>' + esc(pd.transfer_backend || "—") + "</b></div>";
+      html += '<div class="kv">卡数合计：<b>' + esc(pd.gpu_count) + "</b> 卡" +
+        "（Prefill <b>" + esc(pd.prefill_gpu_count) + "</b>卡/" + esc(pd.prefill_instances || 1) + "台" +
+        " + Decode <b>" + esc(pd.decode_gpu_count) + "</b>卡/" + esc(pd.decode_instances || 1) + "台）</div>";
       html += '<div class="kv">Prefill 参数：<code>' +
         esc(kvLine(pd.prefill && pd.prefill.params, pd.prefill && pd.prefill.param_sources)) + "</code></div>";
       html += '<div class="kv">Decode 参数：<code>' +

@@ -435,10 +435,14 @@ def extract_role(framework, cmd, model_cfg=None, gpu_type=None):
 
 
 def build_pd(framework, prefill_cmd, decode_cmd, router_cmd="",
-             model_cfg=None, gpu_type=None):
+             model_cfg=None, gpu_type=None,
+             prefill_instances=1, decode_instances=1):
     """
     解析 PD 分离三条命令 → (combined_launch_cmd, pd_meta)。
     pd_meta 结构与 upload._build_pd 完全一致，供 scanner._split_pd 正确入库。
+
+    prefill_instances / decode_instances 为各角色实例台数（默认各 1）；
+    prefill_gpu_count / decode_gpu_count / gpu_count 均为实例放大后的合计。
     """
     pf = extract_role(framework, prefill_cmd, model_cfg, gpu_type)
     dc = extract_role(framework, decode_cmd, model_cfg, gpu_type)
@@ -458,7 +462,8 @@ def build_pd(framework, prefill_cmd, decode_cmd, router_cmd="",
 
     pm_fw = "vllm" if framework == "vllm-ascend" else framework
     pf_gpus, dc_gpus, total_gpus = gc.annotate_pd_gpu_counts(
-        pm_fw, pf["params"], dc["params"])
+        pm_fw, pf["params"], dc["params"],
+        prefill_instances, decode_instances)
 
     combined = f"# PREFILL\n{prefill_cmd}\n\n# DECODE\n{decode_cmd}"
     if router_cmd:
@@ -472,6 +477,8 @@ def build_pd(framework, prefill_cmd, decode_cmd, router_cmd="",
         "gpu_count": total_gpus,
         "prefill_gpu_count": pf_gpus,
         "decode_gpu_count": dc_gpus,
+        "prefill_instances": prefill_instances,
+        "decode_instances": decode_instances,
         "model_arch": pf_extra.get("model_arch"),
         "model_meta": pf_extra.get("model_meta"),
         "param_notes": pf_extra.get("param_notes"),
@@ -751,6 +758,8 @@ def build_metadata(meta: dict, params: dict, extra: dict,
         out["gpu_count"] = pd.get("gpu_count", out["gpu_count"])
         out["prefill_gpu_count"] = pd.get("prefill_gpu_count")
         out["decode_gpu_count"] = pd.get("decode_gpu_count")
+        out["prefill_instances"] = pd.get("prefill_instances")
+        out["decode_instances"] = pd.get("decode_instances")
     return out
 
 
@@ -778,6 +787,11 @@ def parse_args():
                         "（sglang --disaggregation-mode decode / vllm kv_role=kv_consumer）")
     p.add_argument("--router-cmd", default="",
                    help="（PD 分离可选）router/proxy 启动命令，解析 --policy/--prefill-policy/--decode-policy")
+    p.add_argument("--prefill-instances", type=int, default=1,
+                   help="（PD 分离可选）prefill 实例台数，默认 1；"
+                        "总卡数 = prefill 单实例卡数 × 台数 + decode 单实例卡数 × 台数")
+    p.add_argument("--decode-instances", type=int, default=1,
+                   help="（PD 分离可选）decode 实例台数，默认 1")
     p.add_argument("--model-config", default="",
                    help="（非 DB 列，强烈建议）模型目录下的 config.json 路径。"
                         "vllm/sglang 的 context_length / dtype / quantization / "
@@ -854,6 +868,9 @@ def main():
         if not args.prefill_cmd or not args.decode_cmd:
             raise SystemExit(
                 "[ERR] --deployment-mode pd_disagg 需同时提供 --prefill-cmd 与 --decode-cmd")
+        if args.prefill_instances < 1 or args.decode_instances < 1:
+            raise SystemExit(
+                "[ERR] --prefill-instances / --decode-instances 必须是 ≥1 的整数")
     elif not meta["launch_cmd"]:
         raise SystemExit("[ERR] colocated 模式需提供 --launch-cmd")
 
@@ -904,13 +921,16 @@ def main():
     if deployment == "pd_disagg":
         combined, pd_meta = build_pd(
             meta["framework"], args.prefill_cmd, args.decode_cmd, args.router_cmd,
-            model_cfg, meta["gpu_type"])
+            model_cfg, meta["gpu_type"],
+            args.prefill_instances, args.decode_instances)
         meta["launch_cmd"] = combined
         params = {}
         extra = {
             "gpu_count": pd_meta["gpu_count"],
             "prefill_gpu_count": pd_meta["prefill_gpu_count"],
             "decode_gpu_count": pd_meta["decode_gpu_count"],
+            "prefill_instances": pd_meta["prefill_instances"],
+            "decode_instances": pd_meta["decode_instances"],
         }
         for key in ("model_arch", "param_notes"):
             if pd_meta.get(key):
@@ -945,7 +965,8 @@ def main():
         pf_p, dc_p = pd_meta["prefill"]["params"], pd_meta["decode"]["params"]
         print(f"[PD] transfer_backend={pd_meta['transfer_backend']}  "
               f"gpu={pd_meta['gpu_count']}"
-              f"(prefill {pd_meta['prefill_gpu_count']}+decode {pd_meta['decode_gpu_count']})")
+              f"(prefill {pd_meta['prefill_gpu_count']}卡/{pd_meta['prefill_instances']}台"
+              f"+decode {pd_meta['decode_gpu_count']}卡/{pd_meta['decode_instances']}台)")
         print("[prefill] " + "  ".join(f"{k}={pf_p[k]}" for k in sorted(pf_p)))
         print("[decode]  " + "  ".join(f"{k}={dc_p[k]}" for k in sorted(dc_p)))
     else:

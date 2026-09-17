@@ -159,6 +159,8 @@ def parse_run_dir(dir_path: str) -> dict:
         "gpu_count": meta.get("gpu_count") or extra.get("gpu_count"),
         "prefill_gpu_count": meta.get("prefill_gpu_count"),
         "decode_gpu_count": meta.get("decode_gpu_count"),
+        "prefill_instances": meta.get("prefill_instances"),
+        "decode_instances": meta.get("decode_instances"),
         "params": meta.get("params", {}),
         "extra": extra,
         "metrics": metrics,

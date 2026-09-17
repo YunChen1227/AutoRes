@@ -63,6 +63,13 @@ def _parse_positive_int(val, label: str) -> int:
     return n
 
 
+def _parse_instance_count(val, label: str) -> int:
+    """PD 角色实例台数：留空 → 默认 1（保持"没传就当 1 个"的老行为），否则须为 ≥1 整数。"""
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return 1
+    return _parse_positive_int(val, label)
+
+
 def _parse_positive_float(val, label: str) -> float | None:
     """解析正浮点数（参数量 B、权重占用 GiB）。留空返回 None（交由 config 推导）。"""
     if val is None or (isinstance(val, str) and not val.strip()):
@@ -525,11 +532,16 @@ def resolve_launch_text(launch_text: str | None) -> str:
 def _build_pd(framework: str, prefill_text: str, decode_text: str,
               router_text: str | None,
               model_cfg: dict | None = None,
-              gpu_type: str | None = None) -> tuple[str, dict]:
+              gpu_type: str | None = None,
+              prefill_instances: int = 1,
+              decode_instances: int = 1) -> tuple[str, dict]:
     """
     解析 PD 分离的 prefill / decode / router 三条命令，返回 (combined_launch_cmd, pd_meta)。
     prefill / decode 必填且角色需匹配；router 可选。
     两个角色跑同一个模型，共用同一份 model_cfg。
+
+    prefill_instances / decode_instances 为各角色部署的实例台数（默认各 1）；
+    pd_meta 里的 prefill_gpu_count / decode_gpu_count / gpu_count 均为实例放大后的合计。
     """
     prefill_cmd = resolve_launch_text(prefill_text)
     decode_cmd = resolve_launch_text(decode_text)
@@ -558,7 +570,8 @@ def _build_pd(framework: str, prefill_text: str, decode_text: str,
                         or dc["disagg"].get("transfer_backend"))
 
     pf_gpus, dc_gpus, total_gpus = launch_params.pd_gpu_counts(
-        framework, pf["params"], dc["params"])
+        framework, pf["params"], dc["params"],
+        prefill_instances, decode_instances)
 
     combined = f"# PREFILL\n{prefill_cmd}\n\n# DECODE\n{decode_cmd}"
     if router_cmd:
@@ -571,6 +584,8 @@ def _build_pd(framework: str, prefill_text: str, decode_text: str,
         "gpu_count": total_gpus,
         "prefill_gpu_count": pf_gpus,
         "decode_gpu_count": dc_gpus,
+        "prefill_instances": prefill_instances,
+        "decode_instances": decode_instances,
         "model_arch": pf_extra.get("model_arch"),
         "param_notes": pf_extra.get("param_notes"),
         "prefill": {
@@ -604,6 +619,8 @@ def ingest(
     prefill_text: str | None = None,
     decode_text: str | None = None,
     router_text: str | None = None,
+    prefill_instances: str | int | None = None,
+    decode_instances: str | int | None = None,
     benchmark_kind: str | None = None,
     config_bytes: bytes | None = None,
 ) -> dict:
@@ -642,14 +659,18 @@ def ingest(
     extra: dict = {"ingest_source": "manual_upload"}
 
     if deployment_mode == "pd_disagg":
+        n_prefill = _parse_instance_count(prefill_instances, "prefill_instances")
+        n_decode = _parse_instance_count(decode_instances, "decode_instances")
         launch_cmd, pd_meta = _build_pd(
             meta["framework"], prefill_text, decode_text, router_text,
-            model_cfg, gpu_type)
+            model_cfg, gpu_type, n_prefill, n_decode)
         params: dict = {}
         pd_block: dict | None = pd_meta
         extra["gpu_count"] = pd_meta["gpu_count"]
         extra["prefill_gpu_count"] = pd_meta["prefill_gpu_count"]
         extra["decode_gpu_count"] = pd_meta["decode_gpu_count"]
+        extra["prefill_instances"] = pd_meta["prefill_instances"]
+        extra["decode_instances"] = pd_meta["decode_instances"]
         for key in ("model_arch", "param_notes"):
             if pd_meta.get(key):
                 extra[key] = pd_meta[key]
@@ -727,6 +748,8 @@ def ingest(
             "gpu_count": pd_block["gpu_count"],
             "prefill_gpu_count": pd_block["prefill_gpu_count"],
             "decode_gpu_count": pd_block["decode_gpu_count"],
+            "prefill_instances": pd_block["prefill_instances"],
+            "decode_instances": pd_block["decode_instances"],
             "prefill": {"params": pd_block["prefill"]["params"],
                         "param_sources": pd_block["prefill"].get("param_sources"),
                         "unrecognized": pd_block["prefill"]["unrecognized"]},

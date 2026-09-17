@@ -212,7 +212,10 @@ def parse_router(router_cmd: str | None) -> dict:
     return _load_pd().parse_router(router_cmd or "")
 
 
-def pd_gpu_counts(framework: str, prefill_params: dict, decode_params: dict) -> tuple[int, int, int]:
-    """PD 分离：回填并行度默认值后算 prefill/decode/总卡数。"""
+def pd_gpu_counts(framework: str, prefill_params: dict, decode_params: dict,
+                  prefill_instances: int = 1,
+                  decode_instances: int = 1) -> tuple[int, int, int]:
+    """PD 分离：回填并行度默认值后算 prefill/decode/总卡数（含实例台数放大）。"""
     pm_fw = "vllm" if framework == "vllm-ascend" else framework
-    return _load_gc().annotate_pd_gpu_counts(pm_fw, prefill_params, decode_params)
+    return _load_gc().annotate_pd_gpu_counts(
+        pm_fw, prefill_params, decode_params, prefill_instances, decode_instances)
