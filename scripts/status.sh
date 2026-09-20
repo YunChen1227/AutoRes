@@ -40,12 +40,14 @@ check_one "API" "$RUN_DIR/api.pid"
 
 echo "[status] API 健康检查 ($HEALTH_URL):"
 if command -v curl >/dev/null 2>&1; then
-    curl -fsS "$HEALTH_URL" || echo "  不可达"
+    # --noproxy '*'：绕开容器/企业环境的 http_proxy，健康检查只打本机回环
+    curl --noproxy '*' -fsS "$HEALTH_URL" || echo "  不可达"
 else
-    python3 -c "
+    "$PYTHON_BIN" -c "
 import urllib.request
 try:
-    print(urllib.request.urlopen('$HEALTH_URL', timeout=2).read().decode())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    print(opener.open('$HEALTH_URL', timeout=2).read().decode())
 except Exception as e:
     print('  不可达:', e)
 "

@@ -131,15 +131,19 @@ echo "[start] 等待 API 就绪 ($HEALTH_URL)..."
 ready=false
 for i in $(seq 1 "$HEALTH_RETRIES"); do
     if command -v curl >/dev/null 2>&1; then
-        if curl -fsS "$HEALTH_URL" >/tmp/autores_health_check.json 2>/dev/null; then
+        # --noproxy '*'：健康检查始终打本机回环，必须绕开容器/企业环境注入的
+        # http_proxy/https_proxy，否则 127.0.0.1 的请求会被丢给代理导致永远探测不到。
+        if curl --noproxy '*' -fsS "$HEALTH_URL" >/tmp/autores_health_check.json 2>/dev/null; then
             ready=true
             break
         fi
     else
+        # urllib 同样会读代理环境变量，这里用空 ProxyHandler 强制直连本机回环。
         if "$PYTHON_BIN" -c "
 import urllib.request, sys
 try:
-    urllib.request.urlopen('$HEALTH_URL', timeout=2)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener.open('$HEALTH_URL', timeout=2)
     sys.exit(0)
 except Exception:
     sys.exit(1)
