@@ -1,0 +1,42 @@
+# OTel Collector config for vllm_lmcache_tier_bench.sh
+#   · LMCache MP server pushes traces + metrics over OTLP gRPC on :4317
+#   · traces  → ./lmcache_traces/traces.jsonl (one OTLP-JSON batch per line; parsed by lmcache_tier_tools.py excel)
+#   · metrics → Prometheus endpoint on :8889 (the bench script scrapes it before and after each run)
+#
+# Launch (pick one):
+#   docker run -d --name lmc-otelcol --network host \
+#     -v $PWD/lmcache_tier_otelcol.yaml:/etc/otelcol.yaml:ro \
+#     -v $PWD/lmcache_traces:/lmcache_traces \
+#     otel/opentelemetry-collector-contrib:latest --config=/etc/otelcol.yaml
+#   or the binary: otelcol-contrib --config=lmcache_tier_otelcol.yaml
+#     (then change file/traces.path below to a local absolute path)
+# Rotated files are named traces-<timestamp>.jsonl; the bench script reads them with the glob traces*.jsonl.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+processors:
+  batch:
+    timeout: 1s
+
+exporters:
+  file/traces:
+    path: /lmcache_traces/traces.jsonl
+    rotation:
+      max_megabytes: 2048
+      max_backups: 50
+  prometheus:
+    endpoint: 0.0.0.0:8889
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [file/traces]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [prometheus]
