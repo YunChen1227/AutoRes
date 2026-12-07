@@ -32,7 +32,12 @@ description: >-
 
 ### 1. 选 run
 
-固定对比前提：`gpu_type` + `model` + `framework` + 关键 params（`tp`/`dp` 等）+ `bench_flush_cache` + `prefix_rate`。
+固定对比前提：`gpu_type` + `model` + `framework` + 关键 params（`tp`/`dp` 等）+ `bench_flush_cache` + `prefix_rate`
++ 部署形态（`deployment_mode` / `instances` / `kv_shared_backend` / `router_policy`）。
+
+多实例集群（`instances>1`，router 后挂 N 个相同实例，可经 Mooncake 等共享 KV 池）：
+bench 只打 router，`concurrency` / 吞吐是**集群总量**；`gpu_count` = 单实例卡数 × instances。
+分析结果会额外给出 `wall_c_per_instance`（≈ 集群 wall ÷ instances）。
 
 可用 MCP：`list_dimension_values`、`count_matching_runs`、`analyze_saturation`，或：
 
@@ -81,6 +86,7 @@ py .cursor/skills/perf-saturation-analysis/scripts/analyze_wall.py \
 
 ### 前提
 - run_id / framework / params / flush / prefix_rate
+- 部署：instances / kv_shared_backend / router_policy；共享池命中均值（`KV_Shared_Hit_Rate(%)`）
 - SLO（若有）
 
 ### 汇总
@@ -99,6 +105,8 @@ py .cursor/skills/perf-saturation-analysis/scripts/analyze_wall.py \
 2. **四指标不定根因**：算力 / KV / 调度需结合 `params` 与 GPU 监控。
 3. **饱和非模型属性**：随输入分布变；random 与 fixed dataset 不可混比。
 4. **缓存混淆**：`bench_flush_cache=false` 且 `prefix_rate>0` 会虚高吞吐，报告中必须标注。
+   共享 KV 池（`kv_shared_backend` 非空）跨实例复用前缀，会抬高吞吐、压低 TTFT：引用 `KV_Shared_Hit_Rate(%)`，
+   与不共享方案对比用 `compare_on=kv_shared_backend`；多实例 vs 单实例对比用机器数归一（`normalize_gpu_scale`）。
 5. **对比前提**：同 `gpu_type`/`model`/`params`；`PROMPTS=CONCURRENCY*5` 使高并发点噪声大 → 置信度下调。
 
 ## 判据摘要

@@ -141,7 +141,8 @@ class Database:
         table = schema.table_for(bk)
         cols = (
             "run_id, run_timestamp, model, model_version, framework, "
-            "framework_version, gpu_type, deployment_mode, gpu_count, extra, metrics"
+            "framework_version, gpu_type, deployment_mode, gpu_count, "
+            "instances, kv_shared_backend, router_policy, extra, metrics"
         )
         sql = f"SELECT {cols} FROM {table}"
         params: list = []
@@ -174,6 +175,9 @@ class Database:
                 "gpu_type": r["gpu_type"],
                 "deployment_mode": r["deployment_mode"],
                 "gpu_count": r["gpu_count"],
+                "instances": r["instances"],
+                "kv_shared_backend": r["kv_shared_backend"],
+                "router_policy": r["router_policy"],
                 "extra": extra if isinstance(extra, dict) else {},
                 "num_metrics": len(metrics) if isinstance(metrics, list) else 0,
                 "benchmark_kind": bk,

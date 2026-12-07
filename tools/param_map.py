@@ -328,13 +328,16 @@ PARAM_PAIRS = [
 
     # ── 分层缓存 / KV offload ──────────────────────────────────────────
     _p("hicache", kind=K_BOOL,
-       sgl_flags=["--enable-hierarchical-cache"],
+       sgl_flags=["--enable-hierarchical-cache", "--enable-hicache"],
        vllm_flags=["--kv-offloading-size"],
        sgl_default=False, vllm_default=None,
        comparable=False,
        note="⚠ 非等价，仅粗略近似：SGLang hierarchical cache 是多级 KV 缓存；"
             "vLLM --kv-offloading-size 是 KV 卸载到 CPU 的容量。"
-            "机制不同，只能标注'两边都启用了某种 KV 分层/卸载'，不宜数值对比。"),
+            "机制不同，只能标注'两边都启用了某种 KV 分层/卸载'，不宜数值对比。"
+            "--enable-hicache 是 memory.py 显式声明的 alias。"
+            "跨实例共享 KV 池（hicache storage backend / MooncakeStoreConnector 等）"
+            "不在本列，见 kv_shared_backend（param_map_kvshare.py）。"),
 ]
 
 # key → 条目

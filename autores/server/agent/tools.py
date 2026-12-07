@@ -105,7 +105,11 @@ TOOL_DEFINITIONS = [
                     "compare_on": {
                         "type": "string",
                         "enum": schema.ALL_DIMENSIONS,
-                        "description": "对比轴：在哪个维度上横向比较",
+                        "description": (
+                            "对比轴：在哪个维度上横向比较。多实例集群用 instances；"
+                            "共享 KV 池 vs 不共享用 kv_shared_backend（不共享为 null，"
+                            "不要把 null 写进 compare_values，缺省即包含）"
+                        ),
                     },
                     "filters": {
                         "type": "object",
@@ -139,6 +143,7 @@ TOOL_DEFINITIONS = [
                             "该型号每机卡数（可为 0.5/0.25 等小数），归一到组内最大机器数，"
                             "吞吐类×机器数比例、并发同比对齐、延迟保持原值；"
                             "机器数相同则自动无操作。要看原始未换算数值时设为 false。"
+                            "多实例 run 的总卡数 = 单实例卡数 × instances，已计入机器数。"
                         ),
                     },
                 },
@@ -155,6 +160,7 @@ TOOL_DEFINITIONS = [
                 "墙并发、推荐运行点、瓶颈归因与置信度。用于回答'饱和并发多少''性能墙'"
                 "'推荐并发''膝点'等容量规划问题。禁止凭肉眼扫指标表估墙，必须用本工具。"
                 "命中超过 max_runs（默认 5）时会要求加约束；结果含 markdown 摘要与 caveats。"
+                "多实例 run（instances>1）的并发是集群总量，另给 wall_c_per_instance。"
             ),
             "parameters": {
                 "type": "object",

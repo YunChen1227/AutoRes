@@ -49,6 +49,8 @@ _SHARED_METRIC_COLUMNS: tuple[str, ...] = (
     "Total_Output_Tokens",
     # KV cache 命中率：强制对齐，跨框架可比（统一 0-100 百分比）
     "KV_Cache_Hit_Rate(%)",
+    # 跨实例共享 KV 池命中率（D28）：共享/外部池命中 token ÷ 总 prompt token，跨框架可比
+    "KV_Shared_Hit_Rate(%)",
     # spec decoding 接受率：不对齐，跨框架不可比（框架前缀列各存各的）
     "SGLang_Spec_Accept_Length",
     "vLLM_Spec_Accept_Rate(%)",
@@ -187,6 +189,13 @@ _MANUAL_ALIASES: dict[str, str] = {
     "kvhitrate": "KV_Cache_Hit_Rate(%)",
     "prefixcachehitrate": "KV_Cache_Hit_Rate(%)",
     "kvcachehitratepct": "KV_Cache_Hit_Rate(%)",
+    "sharedhitrate": "KV_Shared_Hit_Rate(%)",
+    "sharedkvhitrate": "KV_Shared_Hit_Rate(%)",
+    "kvsharedhitrate": "KV_Shared_Hit_Rate(%)",
+    "externalhitrate": "KV_Shared_Hit_Rate(%)",
+    "externalprefixcachehitrate": "KV_Shared_Hit_Rate(%)",
+    "storagehitrate": "KV_Shared_Hit_Rate(%)",
+    "l3hitrate": "KV_Shared_Hit_Rate(%)",
     # spec decoding
     "sglangacceptlength": "SGLang_Spec_Accept_Length",
     "sglangspecacceptlength": "SGLang_Spec_Accept_Length",

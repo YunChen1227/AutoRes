@@ -17,14 +17,21 @@ SQLite 表结构定义与共享常量（design.md §6）。
   <param>           : 单机/分布式的结构化启动参数（独立列，D18）
   prefill_<param>   : PD 分离时 prefill 实例的同名参数（非 PD 记录为 NULL）
   decode_<param>    : PD 分离时 decode 实例的同名参数（非 PD 记录为 NULL）
-  pd_transfer_backend / router_*  : PD 专属（传输后端、路由策略）
+  pd_transfer_backend             : PD 专属（KV 传输后端）
+  router_*          : 路由策略（PD 的 prefill/decode 策略；多实例集群也用 router_policy）
+  instances         : 单机/分布式的实例台数（router 后挂 N 个相同实例，默认 1；PD 为 NULL，
+                      用 prefill_instances / decode_instances）
+  kv_shared_backend : 跨实例共享 KV 池后端（mooncake / lmcache / hf3fs / ...），无则 NULL；
+                      单机/分布式与 PD 都可能有（param_map_kvshare.py，D28）
   extra             : TEXT（JSON，框架专属细节 + 未识别参数 + PD 原文/长尾字段）
   metrics           : TEXT（JSON 数组，每个场景行键组合一条）
   created_at        : TEXT（ISO 8601）
 
   单行存储约定（D22，用户确认）：
-    - 单机/分布式记录：<param> 有值，prefill_/decode_/router_/pd_ 全部 NULL；
+    - 单机/分布式记录：<param> 有值，prefill_/decode_/pd_ 全部 NULL；
+      instances 有值；多实例集群给了 router 命令时 router_policy 有值（D28 放宽）。
     - PD 分离记录：<param> 全部 NULL，prefill_/decode_ 有值，router_/pd_transfer_backend 有值。
+    - kv_shared_backend 两种模式都可能有值。
     这样"不再为 PD 单独维护一套表结构"，靠 deployment_mode 区分即可。
 
 ingest_log 表：已入库目录台账。
@@ -136,8 +143,14 @@ _PD_META_COLUMNS = [
     ("router_policy", "TEXT"),
     ("router_prefill_policy", "TEXT"),
     ("router_decode_policy", "TEXT"),
+    # 多实例集群 / 共享 KV 池（D28）
+    ("instances", "INTEGER"),
+    ("kv_shared_backend", "TEXT"),
 ]
 PD_META_DIMENSIONS = [name for name, _t in _PD_META_COLUMNS]
+
+# 部署规模 / 共享缓存维度：可作为 Agent 对比轴与筛选条件（D28）
+DEPLOY_DIMENSIONS = ["instances", "kv_shared_backend", "router_policy"]
 
 # 布尔型参数（SQLite 存 0/1，读出还原 bool）——含前缀版本，便于两处判定复用
 BOOL_PARAMS = set(_BASE_BOOL)
@@ -163,7 +176,7 @@ def is_bool_dim(dim: str) -> bool:
 # Agent 可用于对比/筛选的 run 级维度（design.md §7.2 list_dimension_values 枚举）。
 # 行键（metric 维度）不在此列表——只能进 metric_filters，不能做 compare_on。
 ALL_DIMENSIONS = (META_DIMENSIONS + PARAM_DIMENSIONS
-                  + ["deployment_mode"] + BENCH_DIMENSIONS)
+                  + ["deployment_mode"] + DEPLOY_DIMENSIONS + BENCH_DIMENSIONS)
 
 # 硬必填的 metric 行键（两个 kind 共用）；其余行键缺列填 N/A。
 REQUIRED_METRIC_DIMENSION_KEYS = ("Input_Length", "Concurrency")
@@ -243,6 +256,7 @@ METADATA_DIRECT_FIELDS: tuple[str, ...] = (
     "gpu_type",
     "launch_cmd",
     "deployment_mode",     # 默认 colocated
+    "instances",           # 单机/分布式实例台数，默认 1（PD 用 prefill/decode_instances）
     "bench_framework",
     "bench_flush_cache",
     "benchmark_kind",      # text | vlm；路由到哪张表，非表列
@@ -264,6 +278,7 @@ METADATA_REQUIRED: frozenset[str] = frozenset({
 METADATA_OPTIONAL_DEFAULTS: dict[str, object] = {
     "model_version": "",
     "deployment_mode": "colocated",
+    "instances": 1,
     "benchmark_kind": DEFAULT_BENCH_KIND,
 }
 
@@ -369,6 +384,11 @@ def migrate(conn) -> None:
             if "PRIMARY KEY" in add_type:
                 continue
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {add_type}")
+            if name == "instances":
+                # D28 之前的单机/分布式记录都是单实例；回填 1，SQL 筛选 instances=1 才能命中老数据
+                conn.execute(
+                    f"UPDATE {table} SET instances = 1 "
+                    "WHERE instances IS NULL AND deployment_mode != 'pd_disagg'")
 
 
 def dimension_column(dimension: str) -> str:
@@ -410,7 +430,10 @@ def doc_to_row(doc: dict, kind: str | None = None) -> dict:
     pd = doc.get("pd") or {}
     pf_params = (pd.get("prefill") or {}).get("params") or {}
     dc_params = (pd.get("decode") or {}).get("params") or {}
-    router = pd.get("router") or {}
+    router = pd.get("router") or doc.get("router") or {}
+    instances = doc.get("instances")
+    if deployment != "pd_disagg" and instances is None:
+        instances = 1
 
     extra_raw = doc.get("extra") or {}
     row = {
@@ -437,6 +460,8 @@ def doc_to_row(doc: dict, kind: str | None = None) -> dict:
         "router_policy": router.get("policy"),
         "router_prefill_policy": router.get("prefill_policy"),
         "router_decode_policy": router.get("decode_policy"),
+        "instances": instances if deployment != "pd_disagg" else None,
+        "kv_shared_backend": doc.get("kv_shared_backend"),
         "extra": json.dumps(doc.get("extra", {}), ensure_ascii=False),
         "metrics": json.dumps(doc.get("metrics", []), ensure_ascii=False),
         "created_at": _iso(doc["created_at"]),
@@ -476,6 +501,10 @@ def row_to_doc(row, kind: str | None = None) -> dict:
         "decode_gpu_count": _rget(row, "decode_gpu_count"),
         "prefill_instances": _rget(row, "prefill_instances"),
         "decode_instances": _rget(row, "decode_instances"),
+        # 老数据（D28 之前）无此列或为 NULL：单机/分布式按 1 个实例理解
+        "instances": (_rget(row, "instances") or 1) if deployment != "pd_disagg" else None,
+        "kv_shared_backend": _rget(row, "kv_shared_backend"),
+        "router_policy": _rget(row, "router_policy"),
         "params": params,
         "extra": extra,
         "metrics": json.loads(row["metrics"]),

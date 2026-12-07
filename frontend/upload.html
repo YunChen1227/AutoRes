@@ -125,8 +125,10 @@
           <b>请上传模型目录下的 config.json</b>（就在 CSV 下方），用于推导参数量 / 权重占用 / 权重精度，
           以及 <code>context_length</code>、<code>dtype</code>、<code>quantization</code> 等启动命令里通常不写的参数。
           不传 config 时参数量需手填，其余推导列留空。<br>
-          默认「单机 / 分布式」；<b>若命令里出现 disaggregation / kv-transfer-config 等 PD 参数，会自动切到「PD 分离」</b>，
-          需分别填写 prefill、decode（router 可选）。
+          默认「单机 / 分布式」；<b>若命令里出现 PD 参数（sglang --disaggregation-mode、vllm NixlConnector / MooncakeConnector 等 PD 类 kv_connector），会自动切到「PD 分离」</b>，
+          需分别填写 prefill、decode（router 可选）。<br>
+          <b>多实例集群</b>（router 后挂 N 个相同实例，可经 Mooncake / LMCache 共享 KV 池）仍选「单机 / 分布式」：
+          填单实例启动命令 + 实例台数（或 Router 的 --worker-urls）；MooncakeStoreConnector、--hicache-storage-backend 等共享池参数不算 PD。
         </div>
 
         <input type="hidden" name="benchmark_kind" value="text">
@@ -168,6 +170,12 @@
               placeholder="例如：&#10;python -m sglang.launch_server \&#10;  --model-path /models/GLM-4.5 \&#10;  --tp-size 8"></textarea>
             <div class="autohint" id="autohint"></div>
           </div>
+          <div class="field">
+            <label>实例台数 <span class="muted">(router 后挂几个相同实例；留空 = 按 Router 的 --worker-urls 个数，否则 1)</span></label>
+            <input type="number" name="instances" id="instances"
+                   min="1" step="1" placeholder="1" style="max-width:120px">
+            <span class="autohint">总卡数 = 单实例卡数 × 台数；多台共享 Mooncake 等 KV 池时同样按台数填</span>
+          </div>
         </div>
 
         <div id="panel-pd" style="display:none;">
@@ -191,11 +199,13 @@
             <input type="number" name="decode_instances" id="decode_instances"
                    min="1" step="1" value="1" style="max-width:120px">
           </div>
-          <div class="field">
-            <label>Router / Proxy 启动命令 <span class="muted">(可选，含轮询策略)</span></label>
-            <textarea name="router_cmd" id="router_cmd"
-              placeholder="python -m sglang_router.launch_router --pd-disaggregation \&#10;  --prefill-policy cache_aware --decode-policy power_of_two \&#10;  --prefill http://p0:30000 --decode http://d0:30000"></textarea>
-          </div>
+        </div>
+
+        <div class="field">
+          <label>Router / Proxy 启动命令 <span class="muted">(可选，含路由策略；多实例写 --worker-urls，PD 写 --prefill/--decode)</span></label>
+          <textarea name="router_cmd" id="router_cmd"
+            placeholder="多实例：vllm-router --policy kv_aware --worker-urls http://i0:8000 http://i1:8000&#10;PD   ：python -m sglang_router.launch_router --pd-disaggregation \&#10;  --prefill-policy cache_aware --decode-policy power_of_two \&#10;  --prefill http://p0:30000 --decode http://d0:30000"></textarea>
+          <div class="autohint" id="routerhint"></div>
         </div>
       </div>
 
@@ -305,6 +315,9 @@
   const prefillCmd = document.getElementById("prefill_cmd");
   const decodeCmd = document.getElementById("decode_cmd");
   const autohint = document.getElementById("autohint");
+  const routerCmd = document.getElementById("router_cmd");
+  const routerHint = document.getElementById("routerhint");
+  const instancesInput = document.getElementById("instances");
 
   function fillSelect(sel, items) {
     (items || []).forEach(function (v) {
@@ -417,13 +430,37 @@
       });
   });
 
-  // 与后端 param_map_pd.looks_like_pd 一致的关键字粗判：填好即自动跳转
+  // 后端不可达时的兜底粗判（主判据是 /api/upload/detect，按 vllm connector 分类 /
+  // sglang disaggregation 参数判断；MooncakeStoreConnector 等共享池 connector 不算 PD）
   function looksLikePd(s) {
     if (!s) return false;
     const low = s.toLowerCase();
-    return low.indexOf("disaggregation") >= 0 ||
-           low.indexOf("kv-transfer-config") >= 0 ||
-           low.indexOf("kv_role") >= 0;
+    return low.indexOf("disaggregation-mode") >= 0 ||
+           low.indexOf("nixlconnector") >= 0 ||
+           low.indexOf("kv_producer") >= 0 ||
+           low.indexOf("kv_consumer") >= 0;
+  }
+
+  function detectCmd(text) {
+    const fd = new FormData();
+    fd.append("framework", frameworkSel.value || "");
+    fd.append("command", text);
+    return fetch("/api/upload/detect", { method: "POST", body: fd })
+      .then(function (r) { return r.json(); })
+      .catch(function () { return { is_pd: looksLikePd(text), kv_shared_backend: null }; });
+  }
+
+  // router --worker-urls 个数（与后端 param_map_pd.parse_router 同口径）
+  function countWorkerUrls(s) {
+    const toks = (s || "").replace(/\\\n/g, " ").split(/\s+/);
+    let n = 0, on = false;
+    toks.forEach(function (t) {
+      if (t === "--worker-urls") { on = true; return; }
+      if (t.indexOf("--worker-urls=") === 0) { n += 1; on = true; return; }
+      if (t.indexOf("--") === 0) { on = false; return; }
+      if (on && t) n += 1;
+    });
+    return n;
   }
 
   function setMode(mode, opts) {
@@ -443,23 +480,50 @@
     t.addEventListener("click", function () { setMode(t.dataset.mode); });
   });
 
-  // 单机命令框里贴了 PD 命令 → 自动切到 PD，并把内容挪到 prefill 框
-  launchCmd.addEventListener("input", function () {
-    if (modeInput.value === "colocated" && looksLikePd(launchCmd.value)) {
+  // 单机命令框里贴了 PD 命令 → 自动切到 PD，并把内容挪到 prefill 框；
+  // 共享 KV 池（Mooncake 等）不是 PD，只回显后端名
+  let detectTimer = null;
+  function onLaunchChange() {
+    clearTimeout(detectTimer);
+    detectTimer = setTimeout(function () {
       const text = launchCmd.value;
-      launchCmd.value = "";
-      setMode("pd_disagg");
-      if (!prefillCmd.value.trim()) prefillCmd.value = text;
-      autohint.textContent = "";
-      // 提示信息放在 PD 面板顶部
-      showPdSwitchHint();
+      if (modeInput.value !== "colocated" || !text.trim()) { autohint.textContent = ""; return; }
+      detectCmd(text).then(function (d) {
+        if (launchCmd.value !== text || modeInput.value !== "colocated") return;
+        if (d && d.is_pd) {
+          launchCmd.value = "";
+          setMode("pd_disagg");
+          if (!prefillCmd.value.trim()) prefillCmd.value = text;
+          autohint.textContent = "";
+          showPdSwitchHint();
+        } else if (d && d.kv_shared_backend) {
+          autohint.style.color = "#0a7c42";
+          autohint.textContent = "检测到跨实例共享 KV 池：" + d.kv_shared_backend +
+            "（不是 PD，按单机/分布式入库；多实例请填下方实例台数或 Router --worker-urls）";
+        } else {
+          autohint.textContent = "";
+        }
+      });
+    }, 400);
+  }
+  launchCmd.addEventListener("input", onLaunchChange);
+  frameworkSel.addEventListener("change", onLaunchChange);
+
+  routerCmd.addEventListener("input", function () {
+    const n = countWorkerUrls(routerCmd.value);
+    if (modeInput.value === "colocated" && n > 0) {
+      routerHint.style.color = "#6b7280";
+      routerHint.textContent = "Router 含 " + n + " 个 --worker-urls" +
+        (instancesInput.value ? "（与实例台数不一致时以台数为准并告警）" : "，实例台数留空将按 " + n + " 入库");
+    } else {
+      routerHint.textContent = "";
     }
   });
 
   function showPdSwitchHint() {
     result.className = "result ok";
     result.innerHTML = "<h4>已自动切换到「PD 分离」</h4>" +
-      '<div class="kv">检测到 disaggregation / kv-transfer-config 参数，' +
+      '<div class="kv">检测到 PD 分离参数（disaggregation-mode / PD 类 kv_connector），' +
       "已把命令放入 <b>Prefill</b> 框，请补充 <b>Decode</b>（及可选 Router）命令。</div>";
     setTimeout(function () {
       if (result.className.indexOf("ok") >= 0) { result.className = "result"; result.innerHTML = ""; }
@@ -523,7 +587,8 @@
     }
     if (d.deployment_mode === "pd_disagg" && d.pd) {
       const pd = d.pd;
-      html += '<div class="kv">传输后端：<b>' + esc(pd.transfer_backend || "—") + "</b></div>";
+      html += '<div class="kv">传输后端：<b>' + esc(pd.transfer_backend || "—") + "</b>" +
+        (pd.kv_shared_backend ? "　共享 KV 池：<b>" + esc(pd.kv_shared_backend) + "</b>" : "") + "</div>";
       html += '<div class="kv">卡数合计：<b>' + esc(pd.gpu_count) + "</b> 卡" +
         "（Prefill <b>" + esc(pd.prefill_gpu_count) + "</b>卡/" + esc(pd.prefill_instances || 1) + "台" +
         " + Decode <b>" + esc(pd.decode_gpu_count) + "</b>卡/" + esc(pd.decode_instances || 1) + "台）</div>";
@@ -543,6 +608,16 @@
         html += '<div class="warn">⚠ 未识别参数（已存入 extra，不影响入库）：' + esc(unrec.join(" ")) + "</div>";
       }
     } else {
+      const inst = d.instances || 1;
+      const per = d.instance_gpu_count != null ? d.instance_gpu_count : d.gpu_count;
+      html += '<div class="kv">规模：<b>' + esc(d.gpu_count != null ? d.gpu_count : "—") + "</b> 卡" +
+        "（单实例 " + esc(per != null ? per : "—") + " 卡 × " + esc(inst) + " 台" +
+        (d.machines ? "，约 " + esc(+d.machines.toFixed(2)) + " 机" : "") + "）</div>";
+      if (d.kv_shared_backend || d.router_policy) {
+        html += '<div class="kv">共享 KV 池：<b>' + esc(d.kv_shared_backend || "无") + "</b>" +
+          (d.kv_share && d.kv_share.connector_raw ? "（" + esc(d.kv_share.connector_raw) + "）" : "") +
+          "　路由策略：<b>" + esc(d.router_policy || "—") + "</b></div>";
+      }
       html += '<div class="kv">生效启动参数：<code>' + esc(kvLine(d.params, d.param_sources)) + "</code></div>";
       if (d.unrecognized && d.unrecognized.length) {
         html += '<div class="warn">⚠ 未识别的参数（已原样存入 extra，不影响入库）：' +
@@ -642,6 +717,9 @@
       if (!decodeCmd.value.trim()) return "请填写 Decode 启动命令";
     } else {
       if (!launchCmd.value.trim()) return "请填写启动命令";
+      if (instancesInput.value && !(parseInt(instancesInput.value, 10) >= 1)) {
+        return "实例台数需为 ≥1 的整数（留空 = 按 Router --worker-urls 推）";
+      }
     }
     if (!benchSel.value) return "请选择 bench 框架（可上传 CSV 自动识别）";
     if (!form.querySelector('input[name="bench_flush_cache"]:checked')) {
@@ -690,6 +768,7 @@
     form.reset();
     setMode("colocated");
     benchHint.textContent = "";
+    routerHint.textContent = "";
     result.className = "result";
     result.innerHTML = "";
   });

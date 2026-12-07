@@ -161,6 +161,10 @@ def parse_run_dir(dir_path: str) -> dict:
         "decode_gpu_count": meta.get("decode_gpu_count"),
         "prefill_instances": meta.get("prefill_instances"),
         "decode_instances": meta.get("decode_instances"),
+        # D28：单机/分布式实例数（老目录没有该键 → 1）与跨实例共享 KV 池后端
+        "instances": (meta.get("instances") or 1) if deployment != "pd_disagg" else None,
+        "kv_shared_backend": (meta.get("kv_shared_backend")
+                              or (extra.get("kv_share") or {}).get("backend")),
         "params": meta.get("params", {}),
         "extra": extra,
         "metrics": metrics,
@@ -169,6 +173,10 @@ def parse_run_dir(dir_path: str) -> dict:
 
     if deployment == "pd_disagg" and meta.get("pd"):
         doc["pd"], extra["pd"] = _split_pd(meta["pd"])
+    elif meta.get("router"):
+        router = meta["router"]
+        doc["router"] = {k: router.get(k) for k in ("policy", "prefill_policy", "decode_policy")}
+        extra["router"] = {k: router.get(k) for k in ("launch_cmd", "_extra")}
     return doc
 
 
@@ -193,7 +201,7 @@ def _split_pd(pd_meta: dict) -> tuple[dict, dict]:
         },
     }
     role_keys = ("launch_cmd", "disagg", "unrecognized",
-                 "params_explicit", "param_sources")
+                 "params_explicit", "param_sources", "kv_share")
     extra_pd = {
         "prefill": {k: prefill.get(k) for k in role_keys},
         "decode": {k: decode.get(k) for k in role_keys},

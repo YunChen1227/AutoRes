@@ -49,6 +49,8 @@ def _constraints_text(constraints: dict) -> str:
         "attention_backend": "Attention后端",
         "bench_framework": "bench框架", "bench_flush_cache": "flush cache",
         "deployment_mode": "部署模式",
+        "instances": "实例数", "kv_shared_backend": "共享KV后端",
+        "router_policy": "路由策略",
     }
     parts = [f"{label_map.get(k, k)}: {v}" for k, v in constraints.items()]
     return " | ".join(parts)
@@ -188,6 +190,7 @@ def _draw_sheet(ws, table: dict, view: dict, compare_on: str) -> None:
     gpu_scaled = table.get("gpu_scaled", False)
     column_gpus = table.get("column_gpus", {})
     column_gpu_types = table.get("column_gpu_types", {})
+    column_instances = table.get("column_instances", {})
     column_scale = table.get("column_scale", {})
     coverage = view.get("coverage") or table.get("coverage") or {}
     notes = table.get("notes") or {}
@@ -235,7 +238,7 @@ def _draw_sheet(ws, table: dict, view: dict, compare_on: str) -> None:
             if gpus:
                 scale = column_scale.get(label, 1)
                 tag = f"×{scale:g}" if scale not in (None, 1) else "基准"
-                parts.append(f"{label}={hardware.unit_desc(gpus, column_gpu_types.get(label, ''))}({tag})")
+                parts.append(f"{label}={hardware.unit_desc(gpus, column_gpu_types.get(label, ''), column_instances.get(label))}({tag})")
         note_bits.append(
             "已按机器数弱扩展归一（机器数 = 卡数 ÷ 该型号每机卡数，可为 0.5/0.25 等小数）："
             "吞吐类×机器数比例、concurrency 同比对齐、"

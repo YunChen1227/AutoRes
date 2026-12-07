@@ -4,6 +4,8 @@
 卡数公式（2026-08，与 autores/server/report/hardware.py 注释一致）：
   vLLM   : gpus = tp × pp × dp（EP/DCP 不额外占卡）
   SGLang : 未开 dp_attention → tp × pp × dp；开启 dp_attention → tp × pp
+  多实例 : 单机/分布式命令按上式算「单实例卡数」，再乘以实例数 instances（默认 1），
+           对应 router 后面挂 N 个相同实例（可共享 Mooncake 等 KV 池）。
   PD 分离: 分别在 prefill / decode 命令上按上式各算一套「单实例卡数」，再乘以
            各自的实例台数（默认各 1 台），总卡数 = prefill 合计 + decode 合计
            （router 不计）。机器台数仍由 hardware.machines_of(总卡数) 折算，无需改动。
@@ -48,16 +50,35 @@ def effective_gpu_count(framework: str, params: dict | None) -> int:
     return tp * pp * dp
 
 
-def annotate_gpu_count(framework: str, params: dict, extra: dict | None = None) -> int:
+def annotate_gpu_count(framework: str, params: dict, extra: dict | None = None,
+                       instances: int = 1) -> int:
     """
     单机/分布式：回填 tp/pp/dp 默认值到 params，计算 gpu_count 写入 extra。
-    返回 gpu_count。
+
+    instances 是同一条命令部署的实例台数（多实例集群 / 共享 KV 池，默认 1）。
+    extra.instance_gpu_count = 单实例卡数；extra.gpu_count = 单实例卡数 × 实例数。
+    返回 gpu_count（含实例放大）。
     """
     fill_parallel_defaults(params)
-    count = effective_gpu_count(framework, params)
+    per_instance = effective_gpu_count(framework, params)
+    count = per_instance * _as_int(instances)
     if extra is not None:
+        extra["instance_gpu_count"] = per_instance
         extra["gpu_count"] = count
     return count
+
+
+def apply_instances(extra: dict, instances: int = 1) -> int:
+    """
+    已由 annotate_gpu_count 算好单实例卡数的 extra，按实例数重算总卡数（就地修改）。
+    供"先解析命令、后拿到实例数"的入库路径使用。返回总卡数。
+    """
+    per_instance = extra.get("instance_gpu_count") or extra.get("gpu_count") or 0
+    n = _as_int(instances)
+    extra["instance_gpu_count"] = per_instance
+    extra["instances"] = n
+    extra["gpu_count"] = per_instance * n
+    return extra["gpu_count"]
 
 
 def annotate_pd_gpu_counts(framework: str, prefill_params: dict, decode_params: dict,

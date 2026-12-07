@@ -162,6 +162,13 @@ def _pd_flag_names() -> set[str]:
     return set(pd.SGL_PD_FLAGS) | {pd.VLLM_KV_FLAG}
 
 
+def detect_kv_shared_backend(framework: str, launch_cmd: str) -> str | None:
+    """供 /api/upload/detect 回显：命令挂的共享 KV 池后端（mooncake 等），无则 None。"""
+    if framework not in supported_frameworks():
+        return None
+    return (extract_kv_share(framework, launch_cmd) or {}).get("backend")
+
+
 def extract_role(framework: str, launch_cmd: str,
                  model_cfg: dict | None = None,
                  gpu_type: str | None = None) -> dict:
@@ -210,6 +217,24 @@ def extract_role(framework: str, launch_cmd: str,
 def parse_router(router_cmd: str | None) -> dict:
     """解析 router/proxy 启动命令，返回 {policy, prefill_policy, decode_policy, _extra}。"""
     return _load_pd().parse_router(router_cmd or "")
+
+
+def extract_kv_share(framework: str, launch_cmd: str) -> dict:
+    """一条命令的跨实例共享 KV 池信息（tools/param_map_kvshare.py，D28）。"""
+    return _load().kvs.extract_kv_share(framework, launch_cmd)
+
+
+def resolve_instances(instances: int | None, router: dict | None) -> tuple[int, list[str]]:
+    """
+    单机/分布式实例数（与 tools/to_csv.py:resolve_instances 同一份实现）。
+    instances=None 时按 router --worker-urls 个数推，都没有为 1。非法值抛 ValueError。
+    """
+    return _load().resolve_instances(instances, router)
+
+
+def apply_instances(extra: dict, instances: int) -> int:
+    """按实例数重算 extra.gpu_count（= 单实例卡数 × 实例数），返回总卡数。"""
+    return _load_gc().apply_instances(extra, instances)
 
 
 def pd_gpu_counts(framework: str, prefill_params: dict, decode_params: dict,

@@ -27,16 +27,23 @@ PD 分离部署（Prefill-Decode Disaggregation）启动参数解析表。
              （kv_producer≈prefill、kv_consumer≈decode、kv_both≈两者合一）
 3. "传输后端"两边取值空间不同但概念一致（KV 怎么在两实例间传）：
      SGLang: transfer_backend ∈ {mooncake(默认), nixl, ascend, fake, mori}
-     vLLM  : kv_connector    ∈ {NixlConnector, LMCacheConnectorV1, P2pNcclConnector,
-                                MultiConnector, SharedStorageConnector, MoRIIOConnector, ...}
+     vLLM  : kv_connector    ∈ {NixlConnector, MooncakeConnector, MoRIIOConnector, ...}
    统一归到 pd_transfer_backend 一个字段（存原始取值，不强行翻译）。
+   ⚠ vLLM 的 kv-transfer-config 不一定是 PD：MooncakeStoreConnector / LMCache* 等
+   是跨实例共享 KV 池（kv_role=kv_both 很常见），OffloadingConnector 是本机卸载。
+   只有 PD 传输类 connector 才判 PD 角色，分类表见 param_map_kvshare.py。
 4. 只对**真正静态**的默认值做回填（STATIC）；运行时推导/无固定值的不回填，
    与 param_map.py 的取舍一致。
 """
 from __future__ import annotations
 
-import json
+import os
+import re
 import shlex
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import param_map_kvshare as kvs  # noqa: E402
 
 # ── 默认值种类（与 param_map.py 对齐）─────────────────────────────────────
 STATIC = "static"
@@ -96,7 +103,9 @@ VLLM_KV_FIELDS = {
 # Router / Proxy：路由策略（sglang_router.launch_router 等）
 #   flag → (字段名, 类型, 说明)
 # ════════════════════════════════════════════════════════════════════════
-ROUTER_POLICIES = ["cache_aware", "round_robin", "random", "power_of_two"]
+# sgl-router/src/config/types.rs PolicyKind（clap value name）
+ROUTER_POLICIES = ["round_robin", "random", "power_of_two", "load_based", "fused_score",
+                   "score_policy", "session_aware", "cache_aware", "sticky"]
 
 ROUTER_FLAGS = {
     "--policy": ("policy", "str", "全局路由策略。"),
@@ -110,7 +119,9 @@ ROUTER_EXTRA_FLAGS = {
     "--worker-startup-timeout-secs": "worker_startup_timeout_secs",
     "--prefill": "prefill_urls",       # 可多次出现
     "--decode": "decode_urls",         # 可多次出现
+    "--worker-urls": "worker_urls",    # 普通（非 PD）实例列表，nargs=+
 }
+_MULTI_VALUE_EXTRA = ("prefill_urls", "decode_urls", "worker_urls")
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -119,6 +130,9 @@ ROUTER_EXTRA_FLAGS = {
 def _split(cmd: str) -> list[str]:
     if not cmd:
         return []
+    # 粘贴的多行命令：反斜杠续行（含末尾孤立的反斜杠）先抹平，否则 shlex 报错退回 split，
+    # 会把带引号的 JSON（--kv-transfer-config）切碎、把反斜杠当成参数值
+    cmd = re.sub(r"\\[ \t]*(\r?\n|$)", " ", cmd)
     try:
         return shlex.split(cmd)
     except ValueError:
@@ -175,14 +189,7 @@ def _coerce(kind: str, raw):
 
 def _vllm_kv_config(cmd: str) -> dict | None:
     """取出 --kv-transfer-config 的 JSON 值并解析；无该 flag 或解析失败返回 None。"""
-    for name, value in _iter_flags(_split(cmd)):
-        if name == VLLM_KV_FLAG and value is not True:
-            try:
-                obj = json.loads(value)
-                return obj if isinstance(obj, dict) else None
-            except (ValueError, TypeError):
-                return None
-    return None
+    return kvs.vllm_kv_config(cmd)
 
 
 def detect_role(framework: str, cmd: str) -> str | None:
@@ -202,11 +209,12 @@ def detect_role(framework: str, cmd: str) -> str | None:
                 return v if v in ("prefill", "decode") else None
         return None
     if framework in ("vllm", "vllm-ascend"):
-        cfg = _vllm_kv_config(cmd)
-        if not cfg:
-            return None
-        role = str(cfg.get("kv_role") or "").strip().lower()
-        return VLLM_KV_ROLE_TO_PD.get(role)
+        # 只看 PD 传输类 connector 的 kv_role；共享池 / 本机卸载 connector 的 kv_both 不算 PD
+        for child in kvs.vllm_pd_connectors(cmd):
+            role = str(child.get("kv_role") or "").strip().lower()
+            if role in VLLM_KV_ROLE_TO_PD:
+                return VLLM_KV_ROLE_TO_PD[role]
+        return None
     return None
 
 
@@ -217,13 +225,14 @@ def is_pd_command(framework: str, cmd: str) -> bool:
 
 def looks_like_pd(cmd: str) -> bool:
     """
-    仅按关键字粗判（不依赖框架），供前端/上传"用户填了字段就自动跳转 PD"用。
-    命中 disaggregation 相关字段或 vLLM 的 kv-transfer-config 即认为是 PD。
+    不依赖框架的粗判，供前端/上传"用户填了字段就自动跳转 PD"用。
+    命中 --disaggregation-mode prefill/decode，或 kv-transfer-config 里有 PD 传输类
+    connector 才算 PD；MooncakeStoreConnector 这类共享池 connector 不算。
     """
     if not cmd:
         return False
-    low = cmd.lower()
-    return ("disaggregation" in low) or ("kv-transfer-config" in low) or ("kv_role" in low)
+    return (detect_role("sglang", cmd) is not None
+            or detect_role("vllm", cmd) is not None)
 
 
 def extract_disagg(framework: str, cmd: str, *, fill_defaults: bool = True) -> dict:
@@ -262,7 +271,9 @@ def extract_disagg(framework: str, cmd: str, *, fill_defaults: bool = True) -> d
                     out[field] = default
 
     elif framework in ("vllm", "vllm-ascend"):
-        cfg = _vllm_kv_config(cmd) or {}
+        # MultiConnector 时取 PD 传输类子 connector（共享池子 connector 由 param_map_kvshare 记录）
+        pd_children = kvs.vllm_pd_connectors(cmd)
+        cfg = pd_children[0] if pd_children else (_vllm_kv_config(cmd) or {})
         for jkey, (field, _note, default) in VLLM_KV_FIELDS.items():
             if jkey in cfg:
                 out[field] = cfg[jkey]
@@ -294,15 +305,42 @@ def parse_router(cmd: str) -> dict:
             out[field] = _coerce(kind, value)
             continue
         exkey = ROUTER_EXTRA_FLAGS.get(name)
-        if exkey is None:
+        if exkey is None or exkey == "worker_urls":
             continue
-        if exkey in ("prefill_urls", "decode_urls"):
+        if exkey in _MULTI_VALUE_EXTRA:
             extra.setdefault(exkey, []).append(value)
         else:
             extra[exkey] = value
+    workers = _nargs_values(tokens, "--worker-urls")
+    if workers:
+        extra["worker_urls"] = workers
     if extra:
         out["_extra"] = extra
     return out
+
+
+def _nargs_values(tokens: list[str], flag: str) -> list[str]:
+    """nargs='+' 的 flag（如 --worker-urls a b c）→ 全部取值；可重复出现。"""
+    vals: list[str] = []
+    i, n = 0, len(tokens)
+    while i < n:
+        name, sep, inline = tokens[i].partition("=")
+        if name != flag:
+            i += 1
+            continue
+        if sep:
+            vals.extend(v for v in inline.split(",") if v)
+        i += 1
+        while i < n and not tokens[i].startswith("-"):
+            vals.append(tokens[i])
+            i += 1
+    return vals
+
+
+def router_worker_count(router: dict | None) -> int | None:
+    """router 命令里 --worker-urls 的实例个数；没写返回 None。"""
+    urls = ((router or {}).get("_extra") or {}).get("worker_urls") or []
+    return len(urls) or None
 
 
 def transfer_backend_of(pd_fields: dict) -> str | None:

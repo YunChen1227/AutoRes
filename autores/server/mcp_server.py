@@ -42,6 +42,12 @@ _INSTRUCTIONS = (
     "3a) 查饱和点 / 推荐并发 / 性能墙 → 调用 analyze_saturation（无需生成 Excel）；\n"
     "3b) 横向对比 → 用 generate_comparison_report 生成报告并返回下载链接。\n"
     "\n"
+    "部署形态维度：instances（colocated 多实例台数，gpu_count 已是集群总卡数）、"
+    "kv_shared_backend（跨实例共享 KV 池后端，如 mooncake / lmcache，null=不共享）、"
+    "router_policy。多实例 vs 单实例对比保持 normalize_gpu_scale=true；"
+    "共享 vs 不共享用 compare_on=kv_shared_backend，并固定 instances / prefix_rate / flush。"
+    "指标 KV_Shared_Hit_Rate(%) 为共享池命中率。\n"
+    "\n"
     "显卡型号管理（配置变更，非压测查询）：\n"
     "- 只读：gpu_type_list / gpu_type_get；\n"
     "- 写入：gpu_type_create / gpu_type_update / gpu_type_delete，"
@@ -202,6 +208,10 @@ def build_mcp_server(db, cfg: Config, reports) -> MCPServer:
         max_runs: 最多分析几条，默认 5；超出则返回需加约束的提示。
         benchmark_kind: text|vlm，默认 text。
 
+        多实例 run 的 concurrency / 吞吐是 router 入口的集群总量，runs 里另带
+        instances / kv_shared_backend / router_policy / mean_shared_hit_rate，
+        各场景带 wall_c_per_instance（≈ 集群 wall ÷ instances）。
+
         返回：{ok, n_runs, settings, runs, markdown, caveats} 或 {ok:false, ...}。"""
         args: dict[str, Any] = {
             "filters": filters,
@@ -239,7 +249,8 @@ def build_mcp_server(db, cfg: Config, reports) -> MCPServer:
 
         提交前建议先用 count_matching_runs 预检、并消除维度歧义。
 
-        compare_on: 对比轴——在哪个维度上横向比较（run 级，不能是行键）。
+        compare_on: 对比轴——在哪个维度上横向比较（run 级，不能是行键）；
+            多实例用 instances，共享 vs 不共享 KV 池用 kv_shared_backend。
         filters: 约束项——其余维度保持一致的等值条件（值可为数组）。
         compare_values: 可选，对比轴上的目标取值；缺省=该轴下所有匹配值。
         exclude: 可选，排除项，键为维度、值为要剔除的取值数组。
@@ -248,6 +259,7 @@ def build_mcp_server(db, cfg: Config, reports) -> MCPServer:
         normalize_gpu_scale: 可选，默认 true。按机器数做弱扩展归一：机器数 =
             总卡数 ÷ 该型号每机卡数（可为 0.5/0.25 等小数），归一到组内最大机器数，
             吞吐×机器数比、并发同比对齐、延迟不变；需看原始值时设 false。
+            多实例 run 的 gpu_count 已是单实例卡数 × instances。
         benchmark_kind: text|vlm，默认 text。
 
         返回：{ok, download_url, filename, summary} 或 {ok: false, error/reason}。"""

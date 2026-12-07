@@ -16,8 +16,9 @@
 | 自然语言对比 | Chatbot 多轮澄清需求 → 确定性流水线查库对齐 → 下载 Excel |
 | 跨框架参数对齐 | `tools/param_map.py` 维护 vLLM ↔ SGLang 启动参数配对（含量纲/类型差异说明） |
 | PD 分离部署 | `tools/param_map_pd.py` 解析 prefill/decode/router 参数；入库 `prefill_*` / `decode_*` 前缀列 |
+| 多实例集群 / 共享 KV 池 | `instances`（router 后的实例台数）、`kv_shared_backend`（Mooncake / LMCache 等共享池后端，`tools/param_map_kvshare.py` 解析）、`router_policy`；总卡数 = 单实例卡数 × 台数（D28） |
 | 卡数自动计算 | 入库时按 tp×pp×dp（sglang 开 dp_attention 时不乘 dp）计算 `gpu_count`；PPU 系列按 16 卡/机计 |
-| KV cache 命中率 | 统一列 `KV_Cache_Hit_Rate(%)`，**跨框架可比** |
+| KV cache 命中率 | 统一列 `KV_Cache_Hit_Rate(%)`，**跨框架可比**；共享池命中另列 `KV_Shared_Hit_Rate(%)` |
 | Spec decoding 指标 | 框架专属列（sglang accept length / vllm accept rate+length），**跨框架不可比** |
 | Excel 对比报告 | 双层表头矩阵宽表；支持多取值两两差异列与按 `Input_Length` 的块汇总；可选按机器数弱扩展归一 |
 
@@ -51,6 +52,7 @@ frontend/upload.html / upload_vlm.html ──────► API 上传 ──�
 - **参数工具**（`tools/`）：
   - `param_map.py` — vLLM/SGLang 启动参数配对表
   - `param_map_pd.py` — PD 分离 / kv-transfer / router 参数解析
+  - `param_map_kvshare.py` — vLLM KV connector 分类（PD 传输 / 共享池 / 本机卸载）与 SGLang HiCache 存储后端
   - `gpu_count.py` — 入库时卡数计算与默认值回填
   - `verify_param_map.py` — 对照上游源码校验 flag 是否仍存在
   - `gpu_memory_presets.py` — 显存档位与 PPU 每机卡数规则
@@ -313,7 +315,8 @@ CLIP / SigLIP 那类 projector 形状不在 `vision_config` 里，会少算几�
 
 | CSV 列 | 跨框架可比 | server=sglang 来源 | server=vllm 来源 |
 |--------|------------|-------------|-----------|
-| `KV_Cache_Hit_Rate(%)` | **是** | `cache_report.cache_hit_rate_pct`（需 bench=sglang） | 脚本注入的 `kv_cache_hit_rate` |
+| `KV_Cache_Hit_Rate(%)` | **是** | `cache_report.cache_hit_rate_pct`（需 bench=sglang） | 脚本注入的 `kv_cache_hit_rate` = (本地 + external 命中) ÷ queries |
+| `KV_Shared_Hit_Rate(%)` | **是** | `cache_report.storage_cached_tokens / total_prompt_tokens`（需 bench=sglang + HiCache L3） | 脚本按 `vllm:external_prefix_cache_hits` 注入的 `kv_shared_hit_rate`（需配 KV connector） |
 | `SGLang_Spec_Accept_Length` | 否（仅 sglang） | `accept_length`（需 bench=sglang） | `N/A` |
 | `vLLM_Spec_Accept_Rate(%)` | 否（仅 vllm） | `N/A` | `spec_decode_acceptance_rate` |
 | `vLLM_Spec_Accept_Length` | 否（仅 vllm） | `N/A` | `spec_decode_acceptance_length` |
@@ -338,7 +341,9 @@ vLLM 那两列的来源是 server `/metrics` 的 `spec_decode_*` 计数器，所
    选好文件后会立刻回显识别到的架构、层数、KV 头数、量化方式，以及推导出的参数量 / 权重占用 /
    权重精度（写进对应输入框的 placeholder，不预填），当场发现传错文件。
 3. 粘贴启动命令（支持 `#` 注释、空行、反斜杠续行）
-4. 选择 **单机/分布式** 或 **PD 分离**（检测到 disaggregation / kv-transfer 参数会自动切换）
+4. 选择 **单机/分布式** 或 **PD 分离**（检测到 `--disaggregation-mode` 或 Nixl / MooncakeConnector 等 PD 类 kv_connector 会自动切换；
+   `MooncakeStoreConnector`、`--hicache-storage-backend` 等共享池参数**不算** PD，只回显共享后端）。
+   多实例集群在「单机/分布式」下填 **实例台数**（留空按 Router 的 `--worker-urls` 个数推），可选填 Router 命令
 5. 填写模型服务信息：`framework`（server 框架：`sglang` / `vllm` / `vllm-ascend`）、`framework_version`、
    `model`，选择 `gpu_type`。
    **参数量（B）**、**权重占用（GiB）**、**权重精度** 三项留空即按 `config.json` 推导，
@@ -386,7 +391,7 @@ vLLM 那两列的来源是 server `/metrics` 的 `spec_decode_*` 计数器，所
 完整表头以 `tools/to_csv.py` 的 `METRIC_FIELD_MAP` 为准；**必填列**只有 `Input_Length`、`Concurrency`，缺测填 `N/A`。
 
 ```csv
-Input_Length,Concurrency,...,Completed,Failed,Total_Input_Tokens,Total_Output_Tokens,KV_Cache_Hit_Rate(%),SGLang_Spec_Accept_Length,vLLM_Spec_Accept_Rate(%),vLLM_Spec_Accept_Length
+Input_Length,Concurrency,...,Completed,Failed,Total_Input_Tokens,Total_Output_Tokens,KV_Cache_Hit_Rate(%),KV_Shared_Hit_Rate(%),SGLang_Spec_Accept_Length,vLLM_Spec_Accept_Rate(%),vLLM_Spec_Accept_Length
 1024,32,...,400,0,409600,81920,63.5,2.87,N/A,N/A
 ```
 
@@ -463,10 +468,14 @@ docker compose up -d
 
 PD 分离额外入库：`deployment_mode=pd_disagg`、`prefill_*` / `decode_*` 镜像列、`router_*`、`pd_transfer_backend`、`prefill_gpu_count` / `decode_gpu_count`。
 
-维护参数表后请运行：
+多实例集群额外入库：`instances`、`kv_shared_backend`、`router_policy`，`extra.instance_gpu_count` / `extra.kv_share`（connector 原名与 extra_config）。
+压测脚本（`tools/vllm_sgl_benchs.sh` / `vlm_benchs.sh`）配 `INSTANCES` / `INSTANCE_URLS` / `ROUTER_CMD`：bench 打 router，
+KV 指标抓取与 flush 扇出到 `INSTANCE_URLS` 的每个实例后求和。
+
+维护参数表后请运行（同时校验 connector 注册名、HiCache 存储后端 choices、sgl-router 策略枚举）：
 
 ```bash
-python tools/verify_param_map.py
+python tools/verify_param_map.py [--vllm ../vllm] [--sglang ../sglang]
 ```
 
 ---

@@ -450,6 +450,13 @@ def _run_meta(doc: dict) -> dict[str, Any]:
         dp = dp if dp is not None else pf.get("dp") or dc.get("dp")
         pp = pp if pp is not None else pf.get("pp") or dc.get("pp")
 
+    instances = doc.get("instances")
+    if deployment != "pd_disagg":
+        try:
+            instances = int(instances or 1)
+        except (TypeError, ValueError):
+            instances = 1
+
     run_id = doc.get("run_id") or doc.get("_id")
     return {
         "run_id": run_id,
@@ -466,7 +473,26 @@ def _run_meta(doc: dict) -> dict[str, Any]:
         "dp": dp,
         "pp": pp,
         "gpu_count": doc.get("gpu_count"),
+        # 多实例集群（D28）：bench 只打 router，concurrency / 吞吐都是集群总量
+        "instances": instances,
+        "kv_shared_backend": doc.get("kv_shared_backend"),
+        "router_policy": doc.get("router_policy"),
+        "mean_kv_hit_rate": _mean_metric(doc, "KV_Cache_Hit_Rate(%)"),
+        "mean_shared_hit_rate": _mean_metric(doc, "KV_Shared_Hit_Rate(%)"),
     }
+
+
+def _mean_metric(doc: dict, key: str) -> float | None:
+    vals = [_num(m.get(key)) for m in (doc.get("metrics") or [])]
+    vals = [v for v in vals if v is not None]
+    return round(sum(vals) / len(vals), 2) if vals else None
+
+
+def _per_instance(c: float | None, instances: Any) -> float | None:
+    """集群总并发 → 单实例并发（router 均衡分发的近似）。"""
+    if c is None or not isinstance(instances, int) or instances <= 1:
+        return None
+    return c / instances
 
 
 def analyze_run(doc: dict, kind: str | None = None, **kwargs) -> dict:
@@ -512,6 +538,9 @@ def _fmt(v: Any, nd: int = 2) -> str:
         return f"{v:.{nd}f}"
     return str(v)
 
+
+def _fmt_pct(v: Any) -> str:
+    return "—" if v is None else f"{_fmt(v)}%"
 
 
 def _wall_metrics(la: ConditionAnalysis) -> tuple[float | None, float | None]:
@@ -572,6 +601,20 @@ def render_markdown(
             f"flush=`{res.get('bench_flush_cache')}` "
             f"kind=`{res.get('benchmark_kind')}`"
         )
+        instances = res.get("instances")
+        multi = isinstance(instances, int) and instances > 1
+        if multi or res.get("kv_shared_backend") or res.get("router_policy"):
+            lines.append(
+                f"- instances=`{instances}` kv_shared_backend=`{res.get('kv_shared_backend')}` "
+                f"router_policy=`{res.get('router_policy')}` "
+                f"KV命中均值={_fmt_pct(res.get('mean_kv_hit_rate'))} "
+                f"共享池命中均值={_fmt_pct(res.get('mean_shared_hit_rate'))}"
+            )
+        if multi:
+            lines.append(
+                f"- 多实例：wall并发 / 吞吐为 router 入口的集群总量；"
+                f"单实例 wall ≈ 集群 wall ÷ {instances}"
+            )
         n_cond = res.get("n_conditions", res.get("n_input_lengths", 0))
         lines.append(
             f"- metrics={res['n_metric_rows']} rows, "
@@ -579,10 +622,13 @@ def render_markdown(
         )
         lines.append("")
         lines.append(
-            "| condition | wall并发 | 推荐运行点 | 峰值吞吐 | "
+            "| condition | wall并发 | "
+            + ("单实例wall | " if multi else "")
+            + "推荐运行点 | 峰值吞吐 | "
             "wall处吞吐 | wall处ITL | USL N* | 瓶颈 | 置信度 |"
         )
-        lines.append("|---|---:|---:|---:|---:|---:|---:|---|---|")
+        lines.append("|---|---:|" + ("---:|" if multi else "")
+                     + "---:|---:|---:|---:|---:|---|---|")
 
         conditions = res.get("by_condition") or res.get("by_input_length") or []
         for la in conditions:
@@ -590,8 +636,10 @@ def render_markdown(
             n_star = None
             if la.usl and la.usl.get("ok"):
                 n_star = la.usl.get("n_star")
+            per_inst = (f"{_fmt(_per_instance(la.wall_c, instances), 1)} | "
+                        if multi else "")
             lines.append(
-                f"| {_fmt_dims(la.dims)} | {_fmt(la.wall_c, 1)} | "
+                f"| {_fmt_dims(la.dims)} | {_fmt(la.wall_c, 1)} | {per_inst}"
                 f"{_fmt(la.recommended_c, 1)} | {_fmt(la.peak_tp)} | "
                 f"{_fmt(wall_tp)} | {_fmt(wall_itl)} | {_fmt(n_star, 1)} | "
                 f"{la.bottleneck} | {la.confidence} |"
@@ -661,7 +709,7 @@ def render_markdown(
         lines.append("1. 客户端偏置（GIL）— 见 `client_bias_suspect`")
         lines.append("2. 四指标不定根因 — 结合 params / 监控")
         lines.append("3. 饱和非模型属性 — 勿跨 dataset 混比")
-        lines.append("4. 缓存混淆 — 核对 flush / prefix_rate（行键）")
+        lines.append("4. 缓存混淆 — 核对 flush / prefix_rate（行键）/ 共享 KV 池（kv_shared_backend、KV_Shared_Hit_Rate）")
         lines.append("5. PROMPTS∝concurrency — 高并发噪声大")
         lines.append("")
 
@@ -714,6 +762,12 @@ def to_jsonable(results: list[dict], *, include_points: bool = True) -> list[dic
             length_to_summary(la, include_points=include_points)
             for la in conditions
         ]
+        per = res.get("instances")
+        if isinstance(per, int) and per > 1:
+            for sm in summaries:
+                sm["wall_c_per_instance"] = _per_instance(sm.get("wall_c"), per)
+                sm["recommended_c_per_instance"] = _per_instance(
+                    sm.get("recommended_c"), per)
         r["by_condition"] = summaries
         r["by_input_length"] = summaries
         out.append(r)
@@ -732,6 +786,31 @@ def collect_caveats(results: list[dict]) -> list[str]:
 
     for res in results:
         flush = res.get("bench_flush_cache")
+        instances = res.get("instances")
+        shared = res.get("kv_shared_backend")
+        if isinstance(instances, int) and instances > 1:
+            add(
+                "multi_instance",
+                f"多实例集群（instances={instances}）：concurrency / 吞吐是 router 入口的集群总量，"
+                "单实例 wall ≈ 集群 wall ÷ instances（router 不均衡时偏乐观）；"
+                "与单实例 run 对比请开机器数归一（normalize_gpu_scale）。",
+            )
+        if shared:
+            sh = res.get("mean_shared_hit_rate")
+            add(
+                "shared_kv",
+                f"共享 KV 池（kv_shared_backend={shared}"
+                + (f"，共享池命中均值 {_fmt(sh)}%" if sh is not None else "，共享池命中率 N/A")
+                + "）：跨实例复用前缀会抬高吞吐、压低 TTFT，墙点受 prefix_rate 与路由策略影响大；"
+                "与不共享方案对比用 compare_on=kv_shared_backend，并保持 prefix_rate / flush 一致。",
+            )
+            if flush is False:
+                add(
+                    "shared_kv_flush",
+                    "共享 KV 池 + bench_flush_cache=false：池内数据跨轮次残留，"
+                    "后跑的轮次命中率虚高（vllm 需 reset_prefix_cache?reset_external=true，"
+                    "sglang 需 /hicache/storage-backend/clear）。",
+                )
         conditions = res.get("by_condition") or res.get("by_input_length") or []
         for la in conditions:
             pr = (la.dims or {}).get("prefix_rate")

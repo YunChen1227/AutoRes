@@ -333,13 +333,19 @@ async def upload_detect(
 ):
     """
     判断一条启动命令是否为 PD 分离（供前端"填好即自动跳转"）。
-    返回 {is_pd, role}；role 为 prefill/decode/both/null。
+    返回 {is_pd, role, kv_shared_backend}；role 为 prefill/decode/both/null，
+    kv_shared_backend 为检测到的跨实例共享 KV 池后端（mooncake 等）或 null。
     """
     role = None
     if framework in launch_params.supported_frameworks():
         role = launch_params.detect_role(framework, command)
     is_pd = role is not None or launch_params.looks_like_pd(command)
-    return JSONResponse({"is_pd": bool(is_pd), "role": role})
+    # 共享 KV 池（MooncakeStoreConnector / hicache storage 等）不是 PD，单独回显
+    kv_shared = None
+    if framework in launch_params.supported_frameworks():
+        kv_shared = launch_params.detect_kv_shared_backend(framework, command)
+    return JSONResponse({"is_pd": bool(is_pd), "role": role,
+                         "kv_shared_backend": kv_shared})
 
 
 @router.post("/api/upload")
@@ -367,10 +373,12 @@ async def upload_run(
     router_cmd: str = Form(""),
     prefill_instances: str = Form("1"),
     decode_instances: str = Form("1"),
+    instances: str = Form(""),
 ):
     """手工上传一次测试结果入库。
 
-    单机/分布式：deployment_mode=colocated，命令走 launch_cmd。
+    单机/分布式：deployment_mode=colocated，命令走 launch_cmd；instances 为实例台数
+               （留空按 router_cmd 的 --worker-urls 推，再没有为 1），router_cmd 可选。
     PD 分离    ：deployment_mode=pd_disagg，命令走 prefill_cmd / decode_cmd（+ router_cmd）。
 
     config_file 是模型目录下的 config.json（可选）。给了它才能推出 context_length /
@@ -409,6 +417,7 @@ async def upload_run(
             router_text=router_cmd,
             prefill_instances=prefill_instances,
             decode_instances=decode_instances,
+            instances=instances,
             benchmark_kind=benchmark_kind,
             config_bytes=config_bytes,
         )

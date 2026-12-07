@@ -568,6 +568,8 @@ def _build_pd(framework: str, prefill_text: str, decode_text: str,
     router = launch_params.parse_router(router_cmd)
     transfer_backend = (pf["disagg"].get("transfer_backend")
                         or dc["disagg"].get("transfer_backend"))
+    kv_shared_backend = (((pf.get("extra") or {}).get("kv_share") or {}).get("backend")
+                         or ((dc.get("extra") or {}).get("kv_share") or {}).get("backend"))
 
     pf_gpus, dc_gpus, total_gpus = launch_params.pd_gpu_counts(
         framework, pf["params"], dc["params"],
@@ -581,6 +583,7 @@ def _build_pd(framework: str, prefill_text: str, decode_text: str,
     pf_extra, dc_extra = pf.get("extra") or {}, dc.get("extra") or {}
     pd_meta = {
         "transfer_backend": transfer_backend,
+        "kv_shared_backend": kv_shared_backend,
         "gpu_count": total_gpus,
         "prefill_gpu_count": pf_gpus,
         "decode_gpu_count": dc_gpus,
@@ -594,6 +597,7 @@ def _build_pd(framework: str, prefill_text: str, decode_text: str,
             "gpu_count": pf_gpus,
             "params_explicit": pf_extra.get("params_explicit"),
             "param_sources": pf_extra.get("param_sources"),
+            "kv_share": pf_extra.get("kv_share"),
         },
         "decode": {
             "params": dc["params"], "launch_cmd": decode_cmd,
@@ -601,10 +605,19 @@ def _build_pd(framework: str, prefill_text: str, decode_text: str,
             "gpu_count": dc_gpus,
             "params_explicit": dc_extra.get("params_explicit"),
             "param_sources": dc_extra.get("param_sources"),
+            "kv_share": dc_extra.get("kv_share"),
         },
         "router": {**router, "launch_cmd": router_cmd},
     }
     return combined, pd_meta
+
+
+def _machines_of(gpus, gpu_type: str) -> float | None:
+    """总卡数 → 机器数（可为小数），供上传成功面板回显。"""
+    if not gpus:
+        return None
+    from autores.server.report import hardware
+    return hardware.machines_of(int(gpus), gpu_type) or None
 
 
 def ingest(
@@ -623,13 +636,16 @@ def ingest(
     decode_instances: str | int | None = None,
     benchmark_kind: str | None = None,
     config_bytes: bytes | None = None,
+    instances: str | int | None = None,
 ) -> dict:
     """
     完整上传流程：校验 → 解析 → 落盘 → 扫描入库。
     落盘后立即执行一轮 Scanner，与独立 Scanner 进程逻辑一致。
 
     deployment_mode:
-      'colocated' —— 单机/分布式：读 launch_text 一条命令（原有行为）；
+      'colocated' —— 单机/分布式：读 launch_text 一条命令；instances 为 router 后挂的
+                     相同实例台数（留空按 router_text 的 --worker-urls 个数推，再没有为 1），
+                     router_text 可选（多实例集群的路由策略）；
       'pd_disagg' —— PD 分离：读 prefill_text / decode_text（必填）+ router_text（可选）。
 
     config_bytes 是模型目录下 config.json 的原文（可选）。给了它才能推出
@@ -657,6 +673,7 @@ def ingest(
     gpu_type = meta["gpu_type"]
 
     extra: dict = {"ingest_source": "manual_upload"}
+    router_block: dict | None = None
 
     if deployment_mode == "pd_disagg":
         n_prefill = _parse_instance_count(prefill_instances, "prefill_instances")
@@ -676,16 +693,34 @@ def ingest(
                 extra[key] = pd_meta[key]
     else:
         launch_cmd = resolve_launch_text(launch_text)
-        # 安全网：单机模式却贴了 PD 命令 → 提示改用 PD 分离（前端应已自动跳转）
+        # 安全网：单机模式却贴了 PD 命令 → 提示改用 PD 分离（前端应已自动跳转）。
+        # MooncakeStoreConnector 等共享 KV 池 connector 不算 PD（param_map_kvshare.py）。
         if launch_params.looks_like_pd(launch_cmd):
             raise UploadError(
-                "检测到 disaggregation / kv-transfer-config 相关参数，"
+                "检测到 PD 分离参数（--disaggregation-mode 或 Nixl/Mooncake 等 PD 传输 connector），"
                 "请切换到「PD 分离」分别填写 prefill 与 decode 命令。"
             )
         params, base_extra = launch_params.extract(
             meta["framework"], launch_cmd, model_cfg, gpu_type)
         extra.update(base_extra)
         pd_block = None
+
+        if router_text and router_text.strip():
+            if len(router_text.encode("utf-8")) > MAX_TXT_BYTES:
+                raise UploadError(f"router 命令超过大小上限（{MAX_TXT_BYTES // 1024} KB）")
+            router_cmd = parse_launch_txt(router_text)
+            router_block = {**launch_params.parse_router(router_cmd), "launch_cmd": router_cmd}
+        raw_inst = None
+        if instances is not None and str(instances).strip():
+            raw_inst = _parse_positive_int(instances, "instances")
+        try:
+            n_inst, inst_notes = launch_params.resolve_instances(raw_inst, router_block)
+        except ValueError as e:
+            raise UploadError(str(e)) from e
+        meta["instances"] = n_inst
+        launch_params.apply_instances(extra, n_inst)
+        if inst_notes:
+            extra["param_notes"] = list(extra.get("param_notes") or []) + inst_notes
 
     # 模型元信息列：表单填了以表单为准，没填用 config 推的；不一致时把告警并入 param_notes，
     # 提交后的回显会一并展示（"config 传错模型"最常在这里现形）。
@@ -706,7 +741,7 @@ def ingest(
         dir_name, dir_path = persist.persist_upload(
             benchmark_root, db, now, meta, metrics, launch_cmd, params, extra,
             deployment_mode=deployment_mode, pd=pd_block, benchmark_kind=kind,
-            model_cfg=model_cfg,
+            model_cfg=model_cfg, router=router_block,
         )
     except persist.PersistError as e:
         raise UploadError(str(e)) from e
@@ -733,6 +768,12 @@ def ingest(
         "deployment_mode": deployment_mode,
         "benchmark_kind": kind,
         "gpu_count": doc.get("gpu_count"),
+        "instances": doc.get("instances"),
+        "instance_gpu_count": doc_extra.get("instance_gpu_count"),
+        "kv_shared_backend": doc.get("kv_shared_backend"),
+        "kv_share": doc_extra.get("kv_share"),
+        "router_policy": doc.get("router_policy"),
+        "machines": _machines_of(doc.get("gpu_count"), doc.get("gpu_type", "")),
         "launch_cmd": doc["launch_cmd"],
         # 让用户提交后立刻看到"哪些值是命令写的、哪些是推出来的"
         "model_config_used": model_cfg is not None,
@@ -745,6 +786,7 @@ def ingest(
     if deployment_mode == "pd_disagg":
         summary["pd"] = {
             "transfer_backend": pd_block["transfer_backend"],
+            "kv_shared_backend": pd_block.get("kv_shared_backend"),
             "gpu_count": pd_block["gpu_count"],
             "prefill_gpu_count": pd_block["prefill_gpu_count"],
             "decode_gpu_count": pd_block["decode_gpu_count"],

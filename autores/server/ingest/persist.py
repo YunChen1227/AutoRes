@@ -53,8 +53,13 @@ def build_metadata(
     deployment_mode: str = "colocated",
     pd: dict | None = None,
     benchmark_kind: str | None = None,
+    router: dict | None = None,
 ) -> dict:
-    """组织 metadata.json（顶层键与 schema.METADATA_DIRECT_FIELDS 一致）。"""
+    """
+    组织 metadata.json（顶层键与 schema.METADATA_DIRECT_FIELDS 一致）。
+    与 tools/to_csv.py:build_metadata 同结构：kv_shared_backend 顶层一份；
+    单机/分布式多实例的 router 块写在顶层 router，PD 的 router 仍在 pd.router。
+    """
     kind = schema.resolve_kind(
         benchmark_kind or meta.get("benchmark_kind")
     ).name
@@ -72,13 +77,18 @@ def build_metadata(
     out["params"] = params
     out["extra"] = extra
     out["gpu_count"] = extra.get("gpu_count")
+    out["kv_shared_backend"] = (extra.get("kv_share") or {}).get("backend")
     if deployment_mode == "pd_disagg" and pd is not None:
         out["pd"] = pd
+        out["instances"] = None
         out["gpu_count"] = pd.get("gpu_count", out["gpu_count"])
         out["prefill_gpu_count"] = pd.get("prefill_gpu_count")
         out["decode_gpu_count"] = pd.get("decode_gpu_count")
         out["prefill_instances"] = pd.get("prefill_instances")
         out["decode_instances"] = pd.get("decode_instances")
+        out["kv_shared_backend"] = pd.get("kv_shared_backend")
+    elif router:
+        out["router"] = router
     return out
 
 
@@ -161,6 +171,7 @@ def persist_upload(
     pd: dict | None = None,
     benchmark_kind: str | None = None,
     model_cfg: dict | None = None,
+    router: dict | None = None,
 ) -> tuple[str, str]:
     """
     落盘一次上传。返回 (dir_name, dir_path)。
@@ -176,7 +187,7 @@ def persist_upload(
     dir_path = os.path.join(root, dir_name)
     metadata = build_metadata(
         meta, launch_cmd, params, extra,
-        deployment_mode=deployment_mode, pd=pd, benchmark_kind=kind,
+        deployment_mode=deployment_mode, pd=pd, benchmark_kind=kind, router=router,
     )
     write_run_dir(dir_path, metrics, metadata, kind, model_cfg)
     return dir_name, dir_path

@@ -180,6 +180,16 @@
     return mode === "pd_disagg" ? "PD 分离" : "单机/分布式";
   }
 
+  // 部署列的附加信息：多实例台数 / 总卡数 / 共享 KV 池 / 路由策略
+  function deployDetail(item) {
+    const bits = [];
+    if (item.instances && item.instances > 1) bits.push(item.instances + " 实例");
+    if (item.gpu_count) bits.push(item.gpu_count + " 卡");
+    if (item.kv_shared_backend) bits.push("共享KV:" + item.kv_shared_backend);
+    if (item.router_policy) bits.push("路由:" + item.router_policy);
+    return bits.length ? '<div class="muted mono">' + escapeHtml(bits.join(" · ")) + "</div>" : "";
+  }
+
   function renderOps(tr, item) {
     const ops = tr.querySelector(".row-ops");
     ops.innerHTML = "";
@@ -275,7 +285,7 @@
         "</td>" +
         "<td>" + fw + "</td>" +
         "<td>" + escapeHtml(item.gpu_type || "") + "</td>" +
-        "<td>" + escapeHtml(deployLabel(item.deployment_mode)) + "</td>" +
+        "<td>" + escapeHtml(deployLabel(item.deployment_mode)) + deployDetail(item) + "</td>" +
         "<td>" + escapeHtml(String(item.num_metrics || 0)) + "</td>" +
         "<td>" + sourceBadge(item) + "</td>" +
         "<td>" + diskBadge(item) +

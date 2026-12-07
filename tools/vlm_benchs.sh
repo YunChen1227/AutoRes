@@ -23,7 +23,20 @@ BENCH_FRAMEWORK="sglang"      # 压测工具框架： sglang | vllm
 DEPLOYMENT_MODE="colocated"   # colocated | pd_disagg
 PREFILL_CMD=""
 DECODE_CMD=""
+PREFILL_INSTANCES=1           # PD：prefill 实例台数（总卡数 = 单实例卡数 × 台数）
+DECODE_INSTANCES=1            # PD：decode 实例台数
+# 可选：router/proxy 命令（--policy/--prefill-policy/--decode-policy/--worker-urls）。
+#   PD 与「单机/分布式多实例」都可填；多实例时 to_csv 会按 --worker-urls 个数推实例数。
 ROUTER_CMD=""
+
+# ── 多实例集群 / 共享 KV 池（colocated 下 router 后面挂 N 个相同实例，如 Mooncake 共享缓存）──
+#   bench 仍只打 router（BASE_URL），CSV 里的并发 / 吞吐是集群总量；
+#   总卡数 = LAUNCH_CMD 的单实例卡数 × INSTANCES，机器数由报告层按卡数折算。
+INSTANCES=""                  # 留空 = 按 ROUTER_CMD 的 --worker-urls 个数推，再没有为 1
+# 各实例的直连 base url（不是 router）。router 的 /metrics 没有引擎计数器，
+#   KV / spec 指标抓取与 flush 会扇出到这里的每个实例后求和；留空则只打 BASE_URL（单实例行为）。
+#   例：INSTANCE_URLS=("http://11.225.66.164:8000" "http://11.225.66.160:8000")
+declare -a INSTANCE_URLS=()
 
 ENDPOINT_MODE="host_port"    # host_port | url
 SERVER_HOST="30.205.160.45"
@@ -240,6 +253,16 @@ echo "================= VLM 压测配置 ================="
 echo "  SERVER_FRAMEWORK = $SERVER_FRAMEWORK"
 echo "  BENCH_FRAMEWORK  = $BENCH_FRAMEWORK"
 echo "  DEPLOYMENT_MODE  = $DEPLOYMENT_MODE"
+if [[ "$DEPLOYMENT_MODE" == "pd_disagg" ]]; then
+    echo "  PD 实例台数      = prefill ${PREFILL_INSTANCES} / decode ${DECODE_INSTANCES}"
+else
+    echo "  INSTANCES        = ${INSTANCES:-<空，按 ROUTER_CMD --worker-urls 推，否则 1>}"
+fi
+if (( ${#INSTANCE_URLS[@]} > 0 )); then
+    echo "  INSTANCE_URLS    = ${INSTANCE_URLS[*]}  (metrics / flush 扇出到各实例)"
+else
+    echo "  INSTANCE_URLS    = <空>  (metrics / flush 只打 BASE_URL)"
+fi
 echo "  ENDPOINT_MODE    = $ENDPOINT_MODE"
 if [[ "$ENDPOINT_MODE" == "url" ]]; then
     echo "  BASE_URL         = $BASE_URL"
@@ -270,18 +293,38 @@ fi
 [[ "$CAPTURE_SPEC" == "none" && ( "$SERVER_FRAMEWORK" != "$BENCH_FRAMEWORK" ) ]] && echo "  ⚠ server≠bench：spec 指标颗粒度错位，本轮不采集（避免误贴标签）"
 echo "============================================"
 
-# ---- 工具函数（flush / metrics 均只打 BASE_URL，与官方 bench 一致）----
+# ---- 工具函数（flush / metrics 打引擎实例：INSTANCE_URLS 非空则扇出，否则只打 BASE_URL）----
 
-# 清空 server 缓存（sglang: /flush_cache；vllm: /reset_prefix_cache）
+# 引擎实例 base url 列表（每行一个）
+_engine_urls() {
+    if (( ${#INSTANCE_URLS[@]} > 0 )); then
+        local u
+        for u in "${INSTANCE_URLS[@]}"; do printf '%s\n' "${u%/}"; done
+    else
+        printf '%s\n' "$BASE_URL"
+    fi
+}
+
+# 清空 server 缓存（逐实例）：
+#   vllm  : POST /reset_prefix_cache?reset_external=true
+#           （vllm/entrypoints/serve/dev/cache/api_router.py；reset_external 同时清
+#            KV connector 侧的外部缓存，如 MooncakeStore / LMCache；需 VLLM_SERVER_DEV_MODE=1）
+#   sglang: POST /flush_cache；开了 HiCache L3 时再 POST /hicache/storage-backend/clear
+#           （sglang/srt/entrypoints/http_server.py；未配存储后端时返回 400，静默忽略）
+#   共享池（Mooncake 等）是多实例共用的，任一实例清一次即可，逐实例清是为了同时清掉各自的 L1/L2。
 flush_server_cache() {
     [[ "$FLUSH_CACHE" == "1" ]] || return 0
-    if [[ "$SERVER_FRAMEWORK" == "vllm" ]]; then
-        curl -s "${CURL_AUTH[@]}" -X POST "${BASE_URL}/reset_prefix_cache" >/dev/null 2>&1 \
-            || echo "[WARN] reset_prefix_cache 失败（vllm server 需 VLLM_SERVER_DEV_MODE=1）"
-    else
-        curl -s "${CURL_AUTH[@]}" -X POST "${BASE_URL}/flush_cache?timeout=60" >/dev/null 2>&1 \
-            || echo "[WARN] flush_cache 失败"
-    fi
+    local u
+    while IFS= read -r u; do
+        if [[ "$SERVER_FRAMEWORK" == "vllm" ]]; then
+            curl -sf "${CURL_AUTH[@]}" -X POST "${u}/reset_prefix_cache?reset_external=true" >/dev/null 2>&1 \
+                || echo "[WARN] ${u} reset_prefix_cache 失败（vllm server 需 VLLM_SERVER_DEV_MODE=1）"
+        else
+            curl -sf "${CURL_AUTH[@]}" -X POST "${u}/flush_cache?timeout=60" >/dev/null 2>&1 \
+                || echo "[WARN] ${u} flush_cache 失败"
+            curl -sf "${CURL_AUTH[@]}" -X POST "${u}/hicache/storage-backend/clear" >/dev/null 2>&1 || true
+        fi
+    done < <(_engine_urls)
 }
 
 # 预热：带图 chat，让视觉编码器也预热。
@@ -390,64 +433,94 @@ PYEOF
     flush_server_cache
 }
 
-# 抓 BASE_URL 的 vllm prefix cache 累计计数：输出 "queries hits"（抓不到输出空串）
+# 逐实例抓 /metrics 拼成一个流（多实例时各实例计数器直接相加 = 集群总量）。
+#   某个实例抓不到时 stderr 告警，并输出一行 "__AUTORES_SCRAPE_FAIL__" 让调用方整轮放弃，
+#   避免只加了部分实例导致 delta 失真。
+_scrape_all_metrics() {
+    local u body
+    while IFS= read -r u; do
+        if body="$(curl -sf "${CURL_AUTH[@]}" "${u}/metrics" 2>/dev/null)"; then
+            printf '%s\n' "$body"
+        else
+            echo "[WARN] 抓取 ${u}/metrics 失败" >&2
+            echo "__AUTORES_SCRAPE_FAIL__"
+        fi
+    done < <(_engine_urls)
+}
+
+# 抓 vllm prefix cache 累计计数（所有实例求和）：输出 "queries hits ext_hits has_ext"（抓不到输出空串）
+#   ext_hits = vllm:external_prefix_cache_hits（KV connector 侧命中，如 MooncakeStore / LMCache；
+#   vllm/v1/metrics/loggers.py）。has_ext=0 表示 server 没配 KV connector，/metrics 里没有该计数器。
+#   口径（vllm/v1/metrics/loggers.py 的 prompt_tokens_cached_by_source 文档）：
+#     总命中 = prefix_cache_hits + external_prefix_cache_hits，分母都是 prefix_cache_queries。
+#   ⚠ 这里必须用 awk（或先落变量再喂给 python），不能写成
+#       curl ... | python3 - <<'PYEOF'
+#     因为 heredoc 是对 fd 0 的重定向，会覆盖管道：python3 - 把 heredoc 当程序体
+#     整篇读到 EOF，之后 sys.stdin 已经空了，curl 的 /metrics 输出永远读不到，
+#     函数恒返回空串 → 上层恒报 "未取到 prefix cache metrics"。
+#   /metrics 不在 vllm 的鉴权前缀（/v1,/v2,/inference,/cohere）内，带不带 Bearer 都能读。
 scrape_vllm_prefix_cache() {
-    curl -s "${CURL_AUTH[@]}" "${BASE_URL}/metrics" 2>/dev/null | python3 - <<'PYEOF'
-import sys
-q = h = 0.0
-found = False
-for line in sys.stdin:
-    line = line.strip()
-    if not line or line.startswith("#"):
-        continue
-    parts = line.split()
-    if len(parts) < 2:
-        continue
-    name = parts[0].split("{")[0]
-    try:
-        val = float(parts[-1])
-    except ValueError:
-        continue
-    if name in ("vllm:prefix_cache_queries_total", "vllm:prefix_cache_queries"):
-        q += val; found = True
-    elif name in ("vllm:prefix_cache_hits_total", "vllm:prefix_cache_hits"):
-        h += val; found = True
-if found:
-    print(f"{q} {h}")
-PYEOF
+    _scrape_all_metrics | awk '
+        $0 == "__AUTORES_SCRAPE_FAIL__" { failed = 1; next }
+        /^[[:space:]]*#/ { next }
+        NF < 2 { next }
+        {
+            name = $1
+            sub(/\{.*$/, "", name)     # 去掉 {model_name="...",engine="0"} 标签
+            if (name == "vllm:prefix_cache_queries_total" || name == "vllm:prefix_cache_queries") {
+                q += $NF; found = 1
+            } else if (name == "vllm:prefix_cache_hits_total" || name == "vllm:prefix_cache_hits") {
+                h += $NF; found = 1
+            } else if (name == "vllm:external_prefix_cache_hits_total" || name == "vllm:external_prefix_cache_hits") {
+                eh += $NF; has_ext = 1
+            }
+        }
+        END { if (found && !failed) printf "%.0f %.0f %.0f %d\n", q, h, eh, has_ext }
+    '
 }
 
 # 把 KV hit rate 注入结果 JSON。
-#   $1=json 文件  $2=百分比(0-100)  $3=bench 框架（决定写哪个 key）
-#   bench=sglang → 嵌套 cache_report.cache_hit_rate_pct
-#   bench=vllm   → 顶层 kv_cache_hit_rate
+#   $1=json 文件  $2=总命中百分比(0-100)  $3=bench 框架（决定写哪个 key）
+#   $4=共享池命中百分比(0-100，可空：server 未配 KV connector 时不写)
+#   bench=sglang → 嵌套 cache_report.cache_hit_rate_pct / cache_report.shared_hit_rate_pct
+#   bench=vllm   → 顶层 kv_cache_hit_rate / kv_shared_hit_rate
 inject_kv_hit_rate() {
-    local jf="$1" pct="$2" bench_fw="$3"
+    local jf="$1" pct="$2" bench_fw="$3" shared="${4:-}"
     [[ -f "$jf" ]] || { echo "[WARN] 结果文件不存在，跳过 KV 注入: $jf"; return 0; }
-    python3 - "$jf" "$pct" "$bench_fw" <<'PYEOF'
+    python3 - "$jf" "$pct" "$bench_fw" "$shared" <<'PYEOF'
 import sys, json
-jf, pct, bench_fw = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+jf, pct, bench_fw, shared = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
 try:
     with open(jf, "r", encoding="utf-8") as f:
         data = json.load(f)
 except Exception as e:
     print(f"[WARN] 读取 {jf} 失败: {e}"); sys.exit(0)
 val = round(pct, 2)
+sval = round(float(shared), 2) if shared != "" else None
 if bench_fw == "sglang":
     cr = data.get("cache_report")
     if not isinstance(cr, dict):
         cr = {}
     cr["cache_hit_rate_pct"] = val
+    if sval is not None:
+        cr["shared_hit_rate_pct"] = sval
     data["cache_report"] = cr
 else:
     data["kv_cache_hit_rate"] = val
+    if sval is not None:
+        data["kv_shared_hit_rate"] = sval
 with open(jf, "w", encoding="utf-8") as f:
     json.dump(data, f, ensure_ascii=False)
-print(f"[OK] KV hit rate={val}% 已注入（key 按 bench={bench_fw}）")
+extra = f" / 共享池命中={sval}%" if sval is not None else ""
+print(f"[OK] KV hit rate={val}%{extra} 已注入（key 按 bench={bench_fw}）")
 PYEOF
 }
 
 # 对 vllm server 抓 KV：压测前后各一次，算 delta 注入（$1=json 文件）
+#   KV_Cache_Hit_Rate  = (Δprefix_cache_hits + Δexternal_prefix_cache_hits) / Δprefix_cache_queries
+#   KV_Shared_Hit_Rate = Δexternal_prefix_cache_hits / Δprefix_cache_queries
+#     （external 命中 = KV connector 侧命中；本地 CPU offload connector 也计在 external 里，
+#      所以共享语义以入库的 kv_shared_backend 为准）
 capture_kv_from_vllm_server() {
     local jf="$1"
     if [[ -z "$PC_BEFORE" ]]; then
@@ -457,15 +530,23 @@ capture_kv_from_vllm_server() {
     if [[ -z "$pc_after" ]]; then
         echo "[WARN] 未取到压测后 vllm prefix cache metrics，跳过 KV（不强求）"; return 0
     fi
-    local q0 h0 q1 h1 dq dh
-    q0=$(echo "$PC_BEFORE" | awk '{print $1}'); h0=$(echo "$PC_BEFORE" | awk '{print $2}')
-    q1=$(echo "$pc_after"  | awk '{print $1}'); h1=$(echo "$pc_after"  | awk '{print $2}')
-    dq=$(python3 -c "print($q1-$q0)"); dh=$(python3 -c "print($h1-$h0)")
-    if python3 -c "import sys; sys.exit(0 if $dq>0 else 1)"; then
-        local pct; pct=$(python3 -c "print($dh/$dq*100.0)")
-        inject_kv_hit_rate "$jf" "$pct" "$BENCH_FRAMEWORK"
+    local q0 h0 e0 x0 q1 h1 e1 x1
+    read -r q0 h0 e0 x0 <<<"$PC_BEFORE"
+    read -r q1 h1 e1 x1 <<<"$pc_after"
+    local dq dh de
+    dq=$(awk -v a="$q1" -v b="$q0" 'BEGIN{printf "%.0f", a-b}')
+    dh=$(awk -v a="$h1" -v b="$h0" 'BEGIN{printf "%.0f", a-b}')
+    de=$(awk -v a="$e1" -v b="$e0" 'BEGIN{printf "%.0f", a-b}')
+    if awk -v q="$dq" 'BEGIN{exit !(q>0)}'; then
+        local pct shared=""
+        pct=$(awk -v h="$dh" -v e="$de" -v q="$dq" 'BEGIN{printf "%.6f", (h+e)/q*100}')
+        if [[ "$x1" == "1" ]]; then
+            shared=$(awk -v e="$de" -v q="$dq" 'BEGIN{printf "%.6f", e/q*100}')
+        fi
+        inject_kv_hit_rate "$jf" "$pct" "$BENCH_FRAMEWORK" "$shared"
     else
-        echo "[WARN] prefix_cache queries delta<=0，跳过 KV hit rate（不强求）"
+        echo "[WARN] prefix_cache queries delta<=0（queries: $q0→$q1），跳过 KV hit rate（不强求）"
+        echo "       常见原因：vllm server 启动带了 --no-enable-prefix-caching，或该模型不支持 prefix caching"
     fi
 }
 
@@ -611,11 +692,14 @@ if [[ "$RUN_TO_CSV" == "1" ]]; then
         echo "       且除非设置 MODEL_PARAMS_B，to_csv 会因无法确定参数量而失败。"
     fi
     if [[ "$DEPLOYMENT_MODE" == "pd_disagg" ]]; then
-        TO_CSV_ARGS+=(--prefill-cmd "$PREFILL_CMD" --decode-cmd "$DECODE_CMD")
-        [[ -n "$ROUTER_CMD" ]] && TO_CSV_ARGS+=(--router-cmd "$ROUTER_CMD")
+        TO_CSV_ARGS+=(--prefill-cmd "$PREFILL_CMD" --decode-cmd "$DECODE_CMD"
+                      --prefill-instances "$PREFILL_INSTANCES" --decode-instances "$DECODE_INSTANCES")
     else
         TO_CSV_ARGS+=(--launch-cmd "$LAUNCH_CMD")
+        [[ -n "$INSTANCES" ]] && TO_CSV_ARGS+=(--instances "$INSTANCES")
     fi
+    [[ -n "$ROUTER_CMD" ]] && TO_CSV_ARGS+=(--router-cmd "$ROUTER_CMD")
+
     python3 "$TO_CSV" "${TO_CSV_ARGS[@]}" \
         || echo "[WARN] to_csv.py 落盘失败，请检查参数（可手动重跑，日志已在 $BASE_LOG_DIR）"
 fi

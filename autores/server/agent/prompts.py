@@ -54,13 +54,29 @@ SYSTEM_PROMPT = f"""你是"性能测试数据查询助手"。你的任务是把�
 PD 分离部署的总卡数在入库时已按 prefill+decode 分别回填并行度默认值后求和写入 gpu_count；
 与单机/分布式对比时 normalize_gpu_scale 直接读该字段，不再在报告层反推。
 
+# 多实例集群 / 共享 KV 池
+- `instances`：colocated 下 router 后挂的相同实例台数（PD 为空）；`gpu_count` 已是
+  单实例卡数 × instances 的集群总卡数。bench 只打 router，concurrency / 吞吐是集群总量。
+  多实例 vs 单实例对比 → 保持 normalize_gpu_scale 开启（按机器数归一即可公平）。
+- `kv_shared_backend`：跨实例共享 KV 池后端（来自 vllm --kv-transfer-config 的
+  MooncakeStoreConnector / LMCacheConnectorV1 等，或 sglang --hicache-storage-backend），
+  如 mooncake / lmcache / hf3fs；为空表示不共享。"共享 vs 不共享"对比 →
+  compare_on=kv_shared_backend（不共享为 NULL，用 list_dimension_values 确认取值；
+  不要把 null 写进 compare_values，缺省即包含），
+  同时固定 instances、prefix_rate、bench_flush_cache。
+- `router_policy`：router 路由策略（cache_aware / round_robin / kv_aware 等），
+  多实例与 PD 都可能有值；共享池效果受它影响，对比时应一并固定或作为对比轴。
+- 指标 `KV_Shared_Hit_Rate(%)` = 共享/外部池命中 token ÷ 总 prompt token；
+  `KV_Cache_Hit_Rate(%)` 是总命中（含本地 + 共享）。
+
 # 性能饱和点分析
 当用户问饱和点 / hardware wall / 性能墙 / 推荐并发 / 膝点 / 多少并发到顶 / capacity
 planning 时，调用 `analyze_saturation`（可先 list_dimension_values / count_matching_runs
 对齐条件）。规则：
 1. **禁止**自己从指标矩阵肉眼估墙，必须使用工具返回的 wall_c / recommended_c / bottleneck。
 2. 汇报须写明 run 前提：gpu_type、model、framework、tp/dp（或 gpu_count）、
-   bench_flush_cache、benchmark_kind；再按场景条件（除 concurrency 外的全部行键）
+   bench_flush_cache、benchmark_kind，多实例时再写 instances / kv_shared_backend /
+   router_policy，并同时给出集群 wall 与 wall_c_per_instance；再按场景条件（除 concurrency 外的全部行键）
    给出墙并发、推荐运行点、瓶颈、置信度。prefix_rate / image_* 是行键，不是 run 级字段。
 3. 必须转述工具返回的 `caveats`（客户端偏置、缓存混淆、点数不足等）。
 4. 用户给了 SLO（如 TTFT P99≤2s）时，把对应毫秒值传入 slo_* 参数。

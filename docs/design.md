@@ -75,6 +75,7 @@
 | D25 | 显卡型号可 CRUD | 硬编码的 `GPU_MEMORY_GIB` dict **迁到** `tools/gpu_types.json` 作唯一真相；`/gpus` 页面与 MCP 五个固定指令（`gpu_type_list/get/create/update/delete`）做增删改查。写操作需 `confirm=true` 两段式；**内置 chat agent 不授予**这些工具。有库内引用的型号不能删；**不允许改名**（历史 `gpu_type` 是裸字符串） | 压测机 `tools/` 需能离线用，故不用 SQLite；型号表频繁增删（未发布卡）不该改代码。见 §5.4.4 |
 | D26 | 删除测试记录（页面专属） | 上传填错 CSV / 启动命令时可删：同时清除**落盘目录 + runs 表行 + ingest_log 台账**。顺序必须**先删目录、再单事务清库**（反过来会让 Scanner 把记录扫回来）。**仅**允许删 `extra.ingest_source == "manual_upload"` 的记录；Scanner 从 NAS 扫入的原始产物不可通过本接口删。**MCP 与内置 Agent 一律不提供**删除能力（比 gpu_type 的 confirm 更严——这里毁掉的是压测原始产物） | 见 §5.4.5；自检 `test/check_delete_run.py` |
 | D27 | 弱扩展归一按机器数，**不按卡数** | `normalize_gpu_scale` 的唯一基准是机器数：`machines = gpu_count / cards_per_machine`，**允许小数**（H20 4 卡 = 0.5 机、2 卡 = 0.25 机）。归一到组内最大机器数，吞吐类 × 比例、`concurrency` 同比对齐、延迟类保持原值。**取消**"同型号按卡数 / 跨型号不能整除则回退按卡数"的旧分支 | 卡数跨型号不可比：H20 8 卡/机与 MLU580 16 卡/机，"1 台机器"才是采购与机房的同口径单位，按卡数比会把 16 卡/机的机器当成两倍规模。同型号下机器数与卡数成正比，结果与旧逻辑等价，所以不必保留两套单位。见 §5.4.6；自检 `test/check_gpu_scale.py` |
+| D28 | 多实例集群 / 跨实例共享 KV 池作为一等部署形态 | colocated 新增 `instances`（router 后挂的相同实例台数，PD 为 NULL）与 `kv_shared_backend`（共享 KV 池后端归一名，NULL=不共享）两列，`router_policy` 放开给 colocated。`gpu_count = 单实例卡数 × instances`（单实例卡数存 `extra.instance_gpu_count`），机器数照 D27 折算。bench 只打 router，CSV 并发 / 吞吐是集群总量。connector 分类严格按 vLLM `kv_connector/factory.py` 注册名：`MooncakeStoreConnector` / `LMCacheConnectorV1` 等是共享池（kv_both **不是** PD），`NixlConnector` / `MooncakeConnector` 等才是 PD 传输；SGLang 认 `--enable-hierarchical-cache` + `--hicache-storage-backend` 与 `--enable-unified-cache-external-linker`。新增指标 `KV_Shared_Hit_Rate(%)`；vLLM 的 `KV_Cache_Hit_Rate(%)` 改为 (本地 + external 命中) ÷ queries | 旧逻辑见到 `--kv-transfer-config` 就判 PD，把 Mooncake 共享池误拒；多实例只按单实例卡数入库，机器数归一失真。见 §5.4.7；自检 `tools/verify_param_map.py` |
 
 ---
 
@@ -442,6 +443,26 @@ scale    = max(machines of the group) / machines
 - **换算范围**：吞吐类（`THROUGHPUT_METRICS`）× scale、`concurrency` × scale；延迟类（TTFT/TPOT/ITL/E2E）与 `input_length` 保持原值
 - **规模描述**：`unit_desc` 统一带机器数，`16卡(2机)` / `4卡(0.5机)`，不再出现只有卡数的写法
 - **关闭方式**：QuerySpec 的 `normalize_gpu_scale=false`，此时输出原始未换算数值
+
+#### 5.4.7 多实例集群与共享 KV 池（D28）
+
+部署形态三类，全部只看 server 启动命令 + 可选 router 命令判定：
+
+| 形态 | deployment_mode | instances | kv_shared_backend | 卡数 |
+|------|-----------------|-----------|-------------------|------|
+| 单实例 | colocated | 1 | NULL | 单实例卡数 |
+| 多实例集群（router 后 N 个相同实例） | colocated | N | NULL | 单实例卡数 × N |
+| 多实例 + 共享 KV 池（Mooncake / LMCache …） | colocated | N | mooncake / lmcache / … | 单实例卡数 × N |
+| PD 分离（可叠加共享池） | pd_disagg | NULL | 同上 | prefill × P + decode × D |
+
+- **解析表**：`tools/param_map_kvshare.py`（stdlib only），基线为 vLLM `distributed/kv_transfer/kv_connector/factory.py`、`config/kv_transfer.py`（MultiConnector 子 connector 各带 kv_role），SGLang `srt/arg_groups/fields/memory.py`、`hicache_hook.py`（storage backend 只在开 hicache 或 PD decode offload 时生效）。`OffloadingConnector` / `SimpleCPUOffloadConnector` / `--kv-offloading-backend` 是本机卸载，只记 `hicache_enabled`，不算共享。LMCache 是否真跨实例取决于它自己的 remote 配置，命令看不出，统一记 `lmcache` 并在 notes 提示
+- **PD 判定**：vLLM 只看 PD 类 connector 的 kv_role（MultiConnector 逐个子 connector）；SGLang 看 `--disaggregation-mode`。`param_map_pd.looks_like_pd` 与 `detect_role` 同口径，前端改调 `/api/upload/detect`
+- **实例数**：`--instances`（上传表单「实例台数」）显式给出为准；留空按 router `--worker-urls` 个数推，再没有为 1；两者不一致时以填写值为准并写 notes
+- **router**：colocated 也解析 `--policy` / `--worker-urls`，策略枚举对齐 sgl-router `config/types.rs` 的 `PolicyKind`；vllm-router（`kv_aware` 等）不在工作区，按原文入库
+- **指标**：`KV_Shared_Hit_Rate(%)` = 共享 / 外部池命中 token ÷ 总 prompt token × 100。vLLM 由脚本抓各实例 `/metrics` 的 `vllm:external_prefix_cache_hits` 与 `prefix_cache_queries` delta 求和注入；SGLang 取 bench `--cache-report` 的 `storage_cached_tokens / total_prompt_tokens`（有逐来源明细却无 storage 记 0）。vLLM `KV_Cache_Hit_Rate(%)` = (Δprefix_cache_hits + Δexternal_prefix_cache_hits) / Δprefix_cache_queries，与 `vllm:prompt_tokens_cached_by_source` 的口径一致
+- **压测脚本**：`INSTANCE_URLS` 配各实例直连地址后，metrics 抓取与 flush 扇出到每个实例（router 的 `/metrics` 没有引擎计数器），任一实例抓取失败整轮放弃；flush 用 vLLM `POST /reset_prefix_cache?reset_external=true`、SGLang `POST /flush_cache` + `POST /hicache/storage-backend/clear`
+- **报告 / 分析**：对齐分组键含 `instances` / `kv_shared_backend` / `router_policy`；`unit_desc` 写作 `16卡(2机,2实例)`；饱和分析给出 `wall_c_per_instance`（≈ 集群 wall ÷ instances），并在共享池 + 不 flush 时提示池内残留
+- **老数据**：migrate 补列时把非 PD 行的 `instances` 回填 1；读出时 NULL 也按 1
 
 ### 5.5 Scanner：扫描、入库与半成品处理（D19）
 

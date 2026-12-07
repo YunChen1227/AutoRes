@@ -4,7 +4,11 @@
 卡数在入库阶段（tools/to_csv.py extract_launch_params / PD extract_role）已按
 tools/gpu_count.py 回填 tp/pp/dp 默认值并写入 extra.gpu_count（或表列 gpu_count）。
 本模块**不再**从 params 反推 PD 总卡数，只消费入库结果；老数据无 gpu_count 时
-才回退到 effective_gpu_count(params) 兜底。
+才回退到 effective_gpu_count(params) × instances 兜底。
+
+多实例集群（D28）：gpu_count 已是「单实例卡数 × instances」的集群总卡数，
+机器数照常 = gpu_count / cards_per_machine，所以多实例 vs 单实例的弱扩展对比
+无需特殊处理；instances 只用于表头展示（'16卡(2机,2实例)'）。
 
 弱扩展对比（normalize_gpu_scale）：
   统一以**机器数**为基准，machines = gpu_count / cards_per_machine，**允许小数**
@@ -76,7 +80,17 @@ def gpu_count_of_doc(doc: dict) -> int:
     extra = doc.get("extra") or {}
     if extra.get("gpu_count") is not None:
         return int(extra["gpu_count"])
-    return effective_gpu_count(doc.get("framework", ""), doc.get("params"))
+    per_instance = effective_gpu_count(doc.get("framework", ""), doc.get("params"))
+    return per_instance * instances_of_doc(doc)
+
+
+def instances_of_doc(doc: dict) -> int:
+    """colocated 多实例台数；PD / 老数据（NULL）按 1。"""
+    try:
+        n = int(doc.get("instances") or 1)
+    except (TypeError, ValueError):
+        return 1
+    return n if n >= 1 else 1
 
 
 def machines_of(gpus: int, gpu_type: str = "") -> float:
@@ -100,12 +114,17 @@ def fmt_machines(machines: float | None) -> str:
     return f"{machines:g}"
 
 
-def unit_desc(gpus: int, gpu_type: str = "") -> str:
-    """人类可读的规模描述，统一带机器数：'16卡(2机)' / '4卡(0.5机)'。"""
+def unit_desc(gpus: int, gpu_type: str = "", instances: int | None = None) -> str:
+    """
+    人类可读的规模描述，统一带机器数：'16卡(2机)' / '4卡(0.5机)'；
+    多实例（instances > 1）追加实例数：'16卡(2机,2实例)'。
+    """
     machines = machines_of(gpus, gpu_type)
+    inst = f"{instances}实例" if instances and instances > 1 else ""
     if machines <= 0:
-        return f"{gpus}卡"
-    return f"{gpus}卡({fmt_machines(machines)}机)"
+        return f"{gpus}卡({inst})" if inst else f"{gpus}卡"
+    inner = fmt_machines(machines) + "机" + (f",{inst}" if inst else "")
+    return f"{gpus}卡({inner})"
 
 
 def _scaled_number(value, scale: float):
@@ -143,7 +162,7 @@ def scale_metrics(metrics: list[dict], scale: float) -> list[dict]:
 def annotate_and_scale(docs: list[dict]) -> bool:
     """
     就地为每个 doc 读取 gpu_count、折算机器数，并归一到组内最大机器数。
-    在 doc 上写入 _gpus / _machines / _scale / _unit_count 注记；
+    在 doc 上写入 _gpus / _instances / _machines / _scale / _unit_count 注记；
     返回是否发生了实际换算（存在 scale != 1）。
     """
     if not docs:
@@ -151,6 +170,7 @@ def annotate_and_scale(docs: list[dict]) -> bool:
 
     for doc in docs:
         doc["_gpus"] = gpu_count_of_doc(doc)
+        doc["_instances"] = instances_of_doc(doc)
         doc["_machines"] = machines_of(doc["_gpus"], doc.get("gpu_type", ""))
 
     bases = [doc["_machines"] for doc in docs if doc["_machines"] > 0]

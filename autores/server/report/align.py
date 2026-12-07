@@ -225,12 +225,14 @@ def build_comparison_table(
     # 每列的卡数 / 显卡型号（弱扩展对比时用于表头标注）
     column_gpus: dict = {}
     column_gpu_types: dict = {}
+    column_instances: dict = {}
     column_scale: dict = {}
     for doc in docs:
         cv = _dimension_value(doc, compare_on)
         if "_gpus" in doc and cv not in column_gpus:
             column_gpus[cv] = doc.get("_gpus")
             column_gpu_types[cv] = doc.get("gpu_type", "")
+            column_instances[cv] = doc.get("_instances", 1)
             column_scale[cv] = doc.get("_scale", 1)
 
     # 收集所有 (行键..., metric_name) 作为行；值按列填充
@@ -357,6 +359,7 @@ def build_comparison_table(
         "gpu_scaled": gpu_scaled and any(s != 1 for s in column_scale.values()),
         "column_gpus": column_gpus,
         "column_gpu_types": column_gpu_types,
+        "column_instances": column_instances,
         "column_scale": column_scale,
         "coverage": {"total_rows": total_rows, "aligned_rows": aligned_rows},
         "benchmark_kind": bk,

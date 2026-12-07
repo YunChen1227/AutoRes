@@ -100,6 +100,15 @@ _SHARED_METRIC_FIELD_MAP = {
     "Total_Output_Tokens": {"sglang": "total_output_tokens",  "vllm": "total_output_tokens"},
     "KV_Cache_Hit_Rate(%)": {"sglang": "cache_report.cache_hit_rate_pct",
                              "vllm": "kv_cache_hit_rate"},
+    # 跨实例共享 KV 池命中率（D28），口径 = 共享/外部池命中 token ÷ 总 prompt token × 100：
+    #   sglang bench：脚本注入 cache_report.shared_hit_rate_pct（server=vllm 时）；
+    #                 未注入时 record_to_row 用 sglang 原生
+    #                 cache_report.storage_cached_tokens / total_prompt_tokens 派生
+    #                 （sglang/benchmark/serving.py，storage 只在 L3 后端命中时出现）
+    #   vllm bench  ：脚本按 /metrics 的 external_prefix_cache_hits /
+    #                 prefix_cache_queries 计数器 delta 注入 kv_shared_hit_rate
+    "KV_Shared_Hit_Rate(%)": {"sglang": "cache_report.shared_hit_rate_pct",
+                              "vllm": "kv_shared_hit_rate"},
     "SGLang_Spec_Accept_Length": {"sglang": "accept_length",              "vllm": None},
     # vLLM spec 两列的来源是 server 的 /metrics（spec_decode_* 计数器），与 bench
     # 框架无关：bench=vllm 时由 vllm bench serve 原生写入，bench=sglang 时由
@@ -204,6 +213,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import param_map as pm  # noqa: E402
 import param_map_pd as pm_pd  # noqa: E402  (PD 分离解析表，与网页上传同源)
+import param_map_kvshare as kvs  # noqa: E402  (跨实例共享 KV 池解析表)
 import gpu_count as gc  # noqa: E402
 import model_config as mc  # noqa: E402  (config.json → 我们的字段 + DERIVED 参数推导)
 from autores.db import schema as db_schema  # noqa: E402
@@ -366,6 +376,17 @@ def extract_launch_params(framework, launch_cmd, model_cfg=None, gpu_type=None):
         if val is not True:
             extra["hicache_detail"] = val
 
+    # 跨实例共享 KV 池 / 本机卸载 connector（param_map_kvshare.py）。
+    # 这些 flag 由 kvs 解析，不算"未识别"；vllm 的 kv-transfer-config 若是 PD 传输
+    # connector，PD 路径（extract_role）也会再剔除一次，口径一致。
+    kv_share = kvs.extract_kv_share(framework, launch_cmd)
+    if kv_share:
+        extra["kv_share"] = kv_share
+        if kv_share.get("local_offload") and "hicache" not in params:
+            params["hicache"] = True
+    kvs_flags = kvs.kvshare_flag_names(pm_fw)
+    unrecognized = [u for u in unrecognized if u.split(" ", 1)[0] not in kvs_flags]
+
     if unrecognized:
         extra["unrecognized"] = unrecognized
 
@@ -459,6 +480,9 @@ def build_pd(framework, prefill_cmd, decode_cmd, router_cmd="",
     router = pm_pd.parse_router(router_cmd)
     transfer_backend = (pf["disagg"].get("transfer_backend")
                         or dc["disagg"].get("transfer_backend"))
+    pf_share = (pf.get("extra") or {}).get("kv_share") or {}
+    dc_share = (dc.get("extra") or {}).get("kv_share") or {}
+    kv_shared_backend = pf_share.get("backend") or dc_share.get("backend")
 
     pm_fw = "vllm" if framework == "vllm-ascend" else framework
     pf_gpus, dc_gpus, total_gpus = gc.annotate_pd_gpu_counts(
@@ -474,6 +498,7 @@ def build_pd(framework, prefill_cmd, decode_cmd, router_cmd="",
     pf_extra, dc_extra = pf.get("extra") or {}, dc.get("extra") or {}
     pd_meta = {
         "transfer_backend": transfer_backend,
+        "kv_shared_backend": kv_shared_backend,
         "gpu_count": total_gpus,
         "prefill_gpu_count": pf_gpus,
         "decode_gpu_count": dc_gpus,
@@ -488,6 +513,7 @@ def build_pd(framework, prefill_cmd, decode_cmd, router_cmd="",
             "gpu_count": pf_gpus,
             "params_explicit": pf_extra.get("params_explicit"),
             "param_sources": pf_extra.get("param_sources"),
+            "kv_share": pf_extra.get("kv_share"),
         },
         "decode": {
             "params": dc["params"], "launch_cmd": decode_cmd,
@@ -495,6 +521,7 @@ def build_pd(framework, prefill_cmd, decode_cmd, router_cmd="",
             "gpu_count": dc_gpus,
             "params_explicit": dc_extra.get("params_explicit"),
             "param_sources": dc_extra.get("param_sources"),
+            "kv_share": dc_extra.get("kv_share"),
         },
         "router": {**router, "launch_cmd": router_cmd},
     }
@@ -578,6 +605,34 @@ def _dim_from_record(record, col, fw_key, fallback_input_len, pm_fw):
     return NA
 
 
+def _sglang_shared_hit_rate(record):
+    """
+    sglang bench --cache-report：storage_cached_tokens / total_prompt_tokens × 100。
+    sglang 只在 L3 命中 > 0 时写 storage_cached_tokens；有逐来源 details
+    （device_cached_tokens 非 None）却没有 storage 说明 L3 命中为 0。
+    没有 cache_report / 没有 details 时返回 None（落 N/A）。
+    """
+    cr = record.get("cache_report")
+    if not isinstance(cr, dict):
+        return None
+    total = cr.get("total_prompt_tokens")
+    try:
+        total = float(total)
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    storage = cr.get("storage_cached_tokens")
+    if storage is None:
+        if cr.get("device_cached_tokens") is None:
+            return None
+        storage = 0
+    try:
+        return round(float(storage) / total * 100.0, 2)
+    except (TypeError, ValueError):
+        return None
+
+
 def record_to_row(framework, record, fallback_input_len, kind="text"):
     """把一条 bench record 映射为 CSV 行（统一列名）。"""
     pm_fw = "vllm" if framework == "vllm-ascend" else framework
@@ -608,6 +663,11 @@ def record_to_row(framework, record, fallback_input_len, kind="text"):
     # vllm 分位常存 percentiles_*_ms 列表（非扁平 p90_*）；扁平缺失时回填
     if pm_fw == "vllm":
         _fill_vllm_percentiles_from_lists(row, record)
+
+    if pm_fw == "sglang" and row.get("KV_Shared_Hit_Rate(%)") in (NA, None):
+        shared = _sglang_shared_hit_rate(record)
+        if shared is not None:
+            row["KV_Shared_Hit_Rate(%)"] = format_num(shared)
 
     # sglang 失败数：errors → num_prompts-completed → len(output_lens)-completed → N/A
     if pm_fw == "sglang" and row.get("Failed") in (NA, None):
@@ -738,7 +798,8 @@ def _collect_metadata_from_args(args) -> dict:
 
 
 def build_metadata(meta: dict, params: dict, extra: dict,
-                   bench_cmd: str = "", pd: dict | None = None) -> dict:
+                   bench_cmd: str = "", pd: dict | None = None,
+                   router: dict | None = None) -> dict:
     """
     组织 metadata.json（§5.3）。
     顶层键仅含 schema.METADATA_DIRECT_FIELDS + 派生块 params/extra/gpu_count。
@@ -753,14 +814,40 @@ def build_metadata(meta: dict, params: dict, extra: dict,
     out["params"] = params
     out["extra"] = extra
     out["gpu_count"] = extra.get("gpu_count")
+    out["kv_shared_backend"] = (extra.get("kv_share") or {}).get("backend")
     if meta.get("deployment_mode") == "pd_disagg" and pd is not None:
         out["pd"] = pd
+        out["instances"] = None
         out["gpu_count"] = pd.get("gpu_count", out["gpu_count"])
         out["prefill_gpu_count"] = pd.get("prefill_gpu_count")
         out["decode_gpu_count"] = pd.get("decode_gpu_count")
         out["prefill_instances"] = pd.get("prefill_instances")
         out["decode_instances"] = pd.get("decode_instances")
+        out["kv_shared_backend"] = pd.get("kv_shared_backend")
+    elif router:
+        out["router"] = router
     return out
+
+
+def resolve_instances(instances, router: dict | None) -> tuple[int, list[str]]:
+    """
+    单机/分布式实例数：显式给了用给的；没给（None）且 router 有 N 个 --worker-urls 就取 N；
+    都没有为 1。显式值与 worker-urls 个数不一致时返回告警（以显式值为准）。
+    与 autores/server/ingest/upload.py 共用本函数，保证两条入库路径口径一致。
+    """
+    notes: list[str] = []
+    workers = pm_pd.router_worker_count(router)
+    if instances is None:
+        if workers:
+            notes.append(f"实例数未填写，按 router --worker-urls 个数取 {workers}")
+            return workers, notes
+        return 1, notes
+    n = int(instances)
+    if n < 1:
+        raise ValueError(f"实例数必须是 ≥1 的整数，收到: {instances}")
+    if workers and workers != n:
+        notes.append(f"实例数={n} 与 router --worker-urls 个数 {workers} 不一致，以填写值为准")
+    return n, notes
 
 
 def parse_args():
@@ -786,7 +873,8 @@ def parse_args():
                    help="（PD 分离必填）decode 实例启动命令；需含角色标识"
                         "（sglang --disaggregation-mode decode / vllm kv_role=kv_consumer）")
     p.add_argument("--router-cmd", default="",
-                   help="（PD 分离可选）router/proxy 启动命令，解析 --policy/--prefill-policy/--decode-policy")
+                   help="（PD 分离 / 多实例可选）router/proxy 启动命令，"
+                        "解析 --policy/--prefill-policy/--decode-policy/--worker-urls")
     p.add_argument("--prefill-instances", type=int, default=1,
                    help="（PD 分离可选）prefill 实例台数，默认 1；"
                         "总卡数 = prefill 单实例卡数 × 台数 + decode 单实例卡数 × 台数")
@@ -827,6 +915,12 @@ def parse_args():
             p.add_argument(flag, default=db_schema.METADATA_OPTIONAL_DEFAULTS[field],
                            choices=list(db_schema.DEPLOYMENT_MODES),
                            help="部署模式 → test_runs.deployment_mode")
+        elif field == "instances":
+            p.add_argument(flag, type=int, default=None,
+                           help="（单机/分布式可选）实例台数：router 后面挂了几个相同实例"
+                                "（多实例集群 / Mooncake 共享 KV 池）→ test_runs.instances。"
+                                "不填时按 --router-cmd 的 --worker-urls 个数推，再没有则为 1；"
+                                "总卡数 = 单实例卡数 × 实例数")
         elif field == "benchmark_kind":
             p.add_argument(flag, default=db_schema.DEFAULT_BENCH_KIND,
                            choices=list(db_schema.BENCH_KIND_CHOICES),
@@ -918,6 +1012,7 @@ def main():
 
     # 提取启动参数（按 server 框架，因为 launch_cmd 是服务端启动命令）
     pd_meta = None
+    router = None
     if deployment == "pd_disagg":
         combined, pd_meta = build_pd(
             meta["framework"], args.prefill_cmd, args.decode_cmd, args.router_cmd,
@@ -938,6 +1033,16 @@ def main():
     else:
         params, extra = extract_launch_params(
             meta["framework"], meta["launch_cmd"], model_cfg, meta["gpu_type"])
+        if args.router_cmd:
+            router = {**pm_pd.parse_router(args.router_cmd), "launch_cmd": args.router_cmd}
+        try:
+            instances, inst_notes = resolve_instances(meta.get("instances"), router)
+        except ValueError as e:
+            raise SystemExit(f"[ERR] --instances: {e}") from e
+        meta["instances"] = instances
+        gc.apply_instances(extra, instances)
+        if inst_notes:
+            extra["param_notes"] = list(extra.get("param_notes") or []) + inst_notes
 
     # 模型元信息列：命令行填了就用填的，没填用 config 推的；两者不符时告警
     meta_notes = mc.merge_model_meta(
@@ -952,7 +1057,8 @@ def main():
         sys.exit("[ERR] 无法确定模型参数量：未给 --model-config 或 config 缺核心形状字段"
                  "（num_hidden_layers / hidden_size / vocab_size），请显式指定 --model-params-b")
 
-    metadata = build_metadata(meta, params, extra, bench_cmd=args.bench_cmd, pd=pd_meta)
+    metadata = build_metadata(meta, params, extra, bench_cmd=args.bench_cmd, pd=pd_meta,
+                              router=router)
     csv_path, meta_path = write_outputs(out_dir, rows, metadata, kind, model_cfg)
 
     print(f"[OK] 落盘完成：{len(rows)} 条指标记录")
@@ -964,12 +1070,19 @@ def main():
     if deployment == "pd_disagg" and pd_meta is not None:
         pf_p, dc_p = pd_meta["prefill"]["params"], pd_meta["decode"]["params"]
         print(f"[PD] transfer_backend={pd_meta['transfer_backend']}  "
+              f"kv_shared_backend={pd_meta.get('kv_shared_backend') or '无'}  "
               f"gpu={pd_meta['gpu_count']}"
               f"(prefill {pd_meta['prefill_gpu_count']}卡/{pd_meta['prefill_instances']}台"
               f"+decode {pd_meta['decode_gpu_count']}卡/{pd_meta['decode_instances']}台)")
         print("[prefill] " + "  ".join(f"{k}={pf_p[k]}" for k in sorted(pf_p)))
         print("[decode]  " + "  ".join(f"{k}={dc_p[k]}" for k in sorted(dc_p)))
     else:
+        share = extra.get("kv_share") or {}
+        print(f"[部署] 实例数={meta.get('instances')} "
+              f"单实例{extra.get('instance_gpu_count')}卡 总{extra.get('gpu_count')}卡  "
+              f"共享KV={share.get('backend') or '无'}"
+              + (f"({share.get('connector_raw')})" if share.get("connector_raw") else "")
+              + (f"  router_policy={router.get('policy')}" if router and router.get("policy") else ""))
         if params:
             src = extra.get("param_sources", {})
             print("[参数] " + "  ".join(
