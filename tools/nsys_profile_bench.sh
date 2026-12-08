@@ -18,11 +18,15 @@
 #   5. POST /stop_profile（或 PROFILE_STEPS 到了自动停）→ cudaProfilerStop()
 #        → nsys 结束采集、关 server、写 .nsys-rep
 #   6. nsys stats 导出 CSV 汇总 + SQLite
+#   7. tools/nsys_report.py 自动分析（AUTO_REPORT=1）→ report/ + <NAME>_report.tgz
 #
 # ★ 产物（都在 OUT_DIR 下）
-#   <NAME>.nsys-rep                 完整时间线报告 → 拷回本地用 Nsight Systems GUI 打开
+#   <NAME>_report.tgz               report/ + bench 结果打包（几 MB），拷回本地解压看 report/diagnosis.md
+#   report/diagnosis.md|json        自动诊断：冷启动 / 瓶颈归类 / 暴露通信 / 卡间等待 / decode 步长，带证据数字
+#   report/{full,steady,decode}/    分阶段 summary.md + timeline.svg（甘特图）+ trace.json（Perfetto）
+#   <NAME>.nsys-rep                 完整时间线报告 → 有 GUI 时用 Nsight Systems 打开
 #                                   （CPU 线程 / CUDA API / kernel / memcpy / NVTX / NCCL 都在一条时间轴上）
-#   <NAME>.sqlite                   nsys stats 自动导出的 SQLite，可直接写 SQL 分析
+#   <NAME>.sqlite                   nsys stats 自动导出的 SQLite，nsys_report.py 的输入，也可直接写 SQL 分析
 #   <NAME>_cuda_gpu_kern_sum.csv    GPU kernel 汇总：Time% / Total / Instances / Avg / Med / Min / Max / StdDev / Name
 #   <NAME>_cuda_api_sum.csv         CUDA API 汇总（cudaLaunchKernel / cudaGraphLaunch / cudaMemcpyAsync ...）
 #   <NAME>_cuda_gpu_mem_time_sum.csv  GPU memcpy / memset 按耗时汇总（H2D / D2H / D2D）
@@ -65,7 +69,9 @@ CONCURRENCY=16
 INPUT_LEN=2048
 OUTPUT_LEN=256
 PROMPTS=32
-WARMUP_REQUESTS=4
+# 预热要让 prefill / decode 各种 batch 形状都在采集前跑过（否则首次 kernel 懒加载 / JIT 会混进报告），
+# 至少 2×CONCURRENCY 条、输入长度与正式负载一致
+WARMUP_REQUESTS=$((CONCURRENCY * 2))
 WARMUP_OUTPUT_LEN=32
 
 # ── nsys 参数 ──
@@ -87,6 +93,8 @@ PROFILE_STEPS=50
 declare -a NSYS_STATS_REPORTS=(cuda_gpu_kern_sum cuda_api_sum cuda_gpu_mem_time_sum
                                cuda_gpu_mem_size_sum nvtx_sum nvtx_gpu_proj_sum osrt_sum)
 TOP_N=25
+# 采完自动跑 tools/nsys_report.py：分阶段报告 + 甘特图 + 自动诊断，并打包成 <NAME>_report.tgz 方便拷回
+AUTO_REPORT=1
 
 SERVER_READY_TIMEOUT=1800     # 等 server 起来的秒数（大模型加载 + 编译较慢）
 REPORT_WAIT_TIMEOUT=1800      # 等 nsys 写完报告的秒数
@@ -95,6 +103,7 @@ OUT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/profile_nsys_$(date +%Y%m
 # └────────────────────────────────────────────────────────────────────────┘
 
 set -o pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # 只查包在不在，不真正 import（import vllm / sglang 要拉起 torch，很慢）
 has_py_pkg() {
@@ -375,6 +384,29 @@ for r in rows[:top_n]:
 PYEOF
 fi
 
+SQLITE="${REPORT%.nsys-rep}.sqlite"
+BUNDLE="${OUT_DIR}/${NAME}_report.tgz"
+if (( AUTO_REPORT )); then
+    if [[ ! -f "$SQLITE" ]]; then
+        echo "[nsys] nsys stats 没导出 SQLite，补导：nsys export --type sqlite"
+        "$NSYS_BIN" export --type sqlite --force-overwrite=true --output "$SQLITE" "$REPORT" \
+            >>"${OUT_DIR}/nsys_stats.log" 2>&1 || echo "[WARN] 导出 SQLite 失败，见 ${OUT_DIR}/nsys_stats.log"
+    fi
+    if [[ -f "$SQLITE" ]]; then
+        echo -e "\n── 自动分析（tools/nsys_report.py）──"
+        if python3 "${SCRIPT_DIR}/nsys_report.py" "$SQLITE" -o "${OUT_DIR}/report"; then
+            tar czf "$BUNDLE" -C "$OUT_DIR" report $(cd "$OUT_DIR" && ls bench.json bench.log 2>/dev/null)
+        else
+            echo "[WARN] nsys_report.py 失败；可手动重跑：python3 ${SCRIPT_DIR}/nsys_report.py $SQLITE"
+        fi
+    fi
+fi
+
 echo -e "\n================= 生成的文件 ================="
 ls -lh "$OUT_DIR"
-echo -e "\n[done] 把 ${REPORT} 拷回本地，用 Nsight Systems GUI 打开看时间线"
+if [[ -f "$BUNDLE" ]]; then
+    echo -e "\n[done] 诊断：${OUT_DIR}/report/diagnosis.md"
+    echo "       拷回本地看（几 MB，含诊断 / 分阶段 summary / 甘特图 SVG / Perfetto trace）：${BUNDLE}"
+else
+    echo -e "\n[done] 把 ${SQLITE} 拷回本地后跑 python3 tools/nsys_report.py 出报告；有 GUI 可直接打开 ${REPORT}"
+fi
