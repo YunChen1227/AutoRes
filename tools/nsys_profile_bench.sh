@@ -37,17 +37,24 @@
 #   · sglang 新版 /start_profile 必须带 admin key：ADMIN_API_KEY 留空时脚本自动生成一个并传给 server。
 # ============================================================================
 
-# ┌──────────────────────── 配置区（改这里，不再传参）────────────────────────┐
-SERVER_FRAMEWORK="sglang"     # 被采样的 server： sglang | vllm（由本脚本在 nsys 下拉起）
-BENCH_FRAMEWORK="sglang"      # 压测工具框架： sglang | vllm（只用来打负载）
+# ┌──────────── 配置区（改这里；SERVER_FRAMEWORK / BENCH_FRAMEWORK 也可用环境变量覆盖）────────────┐
+# 被采样的 server（由本脚本在 nsys 下拉起）： auto | sglang | vllm
+#   auto = 按当前镜像装了哪个自动选；两个都装了会报错，需显式指定
+SERVER_FRAMEWORK="${SERVER_FRAMEWORK:-auto}"
+# 压测工具框架（只用来打负载）： auto | sglang | vllm；auto = 跟 SERVER_FRAMEWORK 一致
+BENCH_FRAMEWORK="${BENCH_FRAMEWORK:-auto}"
 
 MODEL_PATH="/mnt/pvc/pvc-sfe-platform-id10001749-vol633083-prd/llm_model/DeepSeek-V4-Flash-w8a8-mtp"
 MODEL="deepseek_v4"           # served-model-name
 TOKENIZER="$MODEL_PATH"
 SERVER_PORT=30000
-# 除模型路径 / 端口 / served-model-name / profiler 开关外的 server 参数（照搬生产启动命令）
-declare -a SERVER_EXTRA_ARGS=(--tp-size 8)
-# 例（vllm）：declare -a SERVER_EXTRA_ARGS=(--tensor-parallel-size 8 --max-model-len 32768)
+TP_SIZE=8                     # sglang 传 --tp-size，vllm 传 --tensor-parallel-size
+# 除模型路径 / 端口 / served-model-name / TP / profiler 开关外的 server 参数（照搬生产启动命令），
+# 两个框架参数名不通用，按框架分开写，只有当前 SERVER_FRAMEWORK 对应的那组生效
+declare -a SGLANG_EXTRA_ARGS=()
+# 例：declare -a SGLANG_EXTRA_ARGS=(--mem-fraction-static 0.85 --context-length 32768)
+declare -a VLLM_EXTRA_ARGS=()
+# 例：declare -a VLLM_EXTRA_ARGS=(--enable-expert-parallel --max-model-len 32768 --gpu-memory-utilization 0.8)
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 
 API_KEY=""
@@ -84,11 +91,38 @@ TOP_N=25
 SERVER_READY_TIMEOUT=1800     # 等 server 起来的秒数（大模型加载 + 编译较慢）
 REPORT_WAIT_TIMEOUT=1800      # 等 nsys 写完报告的秒数
 
-NAME="${SERVER_FRAMEWORK}_c${CONCURRENCY}_i${INPUT_LEN}_o${OUTPUT_LEN}"
 OUT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/profile_nsys_$(date +%Y%m%d_%H%M%S)"
 # └────────────────────────────────────────────────────────────────────────┘
 
 set -o pipefail
+
+# 只查包在不在，不真正 import（import vllm / sglang 要拉起 torch，很慢）
+has_py_pkg() {
+    python3 -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('$1') else 1)" 2>/dev/null
+}
+if [[ "$SERVER_FRAMEWORK" == "auto" ]]; then
+    has_py_pkg sglang && HAS_SGLANG=1 || HAS_SGLANG=0
+    has_py_pkg vllm && HAS_VLLM=1 || HAS_VLLM=0
+    if (( HAS_SGLANG && HAS_VLLM )); then
+        echo "[ERR] 当前镜像 sglang 和 vllm 都装了，请指定：SERVER_FRAMEWORK=sglang|vllm bash $0" >&2
+        exit 1
+    elif (( HAS_SGLANG )); then
+        SERVER_FRAMEWORK="sglang"
+    elif (( HAS_VLLM )); then
+        SERVER_FRAMEWORK="vllm"
+    else
+        echo "[ERR] 当前镜像里 sglang 和 vllm 都没装" >&2
+        exit 1
+    fi
+    echo "[auto] SERVER_FRAMEWORK=$SERVER_FRAMEWORK"
+fi
+[[ "$BENCH_FRAMEWORK" == "auto" ]] && BENCH_FRAMEWORK="$SERVER_FRAMEWORK"
+for fw in "$SERVER_FRAMEWORK" "$BENCH_FRAMEWORK"; do
+    [[ "$fw" == "sglang" || "$fw" == "vllm" ]] || { echo "[ERR] 框架只能是 auto|sglang|vllm（当前：$fw）" >&2; exit 1; }
+    has_py_pkg "$fw" || { echo "[ERR] 当前镜像没有安装 $fw" >&2; exit 1; }
+done
+
+NAME="${SERVER_FRAMEWORK}_c${CONCURRENCY}_i${INPUT_LEN}_o${OUTPUT_LEN}"
 BASE_URL="http://127.0.0.1:${SERVER_PORT}"
 REPORT="${OUT_DIR}/${NAME}.nsys-rep"
 
@@ -119,17 +153,20 @@ if [[ "$SERVER_FRAMEWORK" == "vllm" ]]; then
     export VLLM_WORKER_MULTIPROC_METHOD=spawn
     SERVER_CMD=(vllm serve "$MODEL_PATH" --served-model-name "$MODEL"
                 --host 127.0.0.1 --port "$SERVER_PORT"
-                --profiler-config.profiler cuda)
+                --profiler-config.profiler cuda
+                --tensor-parallel-size "$TP_SIZE")
     [[ "$NVTX_LAYERWISE" == "1" ]] && SERVER_CMD+=(--enable-layerwise-nvtx-tracing)
     [[ -n "$API_KEY" ]] && SERVER_CMD+=(--api-key "$API_KEY")
+    SERVER_CMD+=("${VLLM_EXTRA_ARGS[@]}")
 else
     SERVER_CMD=(python3 -m sglang.launch_server --model-path "$MODEL_PATH" --served-model-name "$MODEL"
                 --host 127.0.0.1 --port "$SERVER_PORT"
-                --admin-api-key "$ADMIN_API_KEY")
+                --admin-api-key "$ADMIN_API_KEY"
+                --tp-size "$TP_SIZE")
     [[ "$NVTX_LAYERWISE" == "1" ]] && SERVER_CMD+=(--enable-layerwise-nvtx-marker)
     [[ -n "$API_KEY" ]] && SERVER_CMD+=(--api-key "$API_KEY")
+    SERVER_CMD+=("${SGLANG_EXTRA_ARGS[@]}")
 fi
-SERVER_CMD+=("${SERVER_EXTRA_ARGS[@]}")
 
 NSYS_CMD=("$NSYS_BIN" profile
           --trace="$NSYS_TRACE"
