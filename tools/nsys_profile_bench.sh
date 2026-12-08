@@ -34,7 +34,7 @@
 #   <NAME>_nvtx_sum.csv             NVTX range 汇总（CPU 侧耗时；开 NVTX_LAYERWISE 后能看到每层）
 #   <NAME>_nvtx_gpu_proj_sum.csv    NVTX range 投影到 GPU 上的耗时（每层在 GPU 上真正花了多久）
 #   <NAME>_osrt_sum.csv             OS runtime 汇总（pthread 锁 / poll / read / write ...）
-#   server.log / bench.log / bench.json   server 输出、bench 输出（bench 数字带采集开销，仅参考）
+#   server.log / bench.log / bench.json(l)   server 输出、bench 输出（bench 数字带采集开销，仅参考）
 #
 # ★ 前置条件
 #   · 本机装了 nsys（`nsys --version`；H20 是 Hopper，建议 2024.x 及以上）。
@@ -249,14 +249,15 @@ base_url, model, input_len, out_len, n, conc, api_key = sys.argv[1:8]
 input_len, out_len, n, conc = int(input_len), int(out_len), int(n), int(conc)
 body = json.dumps({
     "model": model,
-    "messages": [{"role": "user", "content": " ".join(["hi"] * max(input_len, 1))}],
+    "prompt": " ".join(["hi"] * max(input_len, 1)),
     "max_tokens": out_len,
     "temperature": 0.0,
+    "ignore_eos": True,
 }).encode()
 headers = {"Content-Type": "application/json"}
 if api_key:
     headers["Authorization"] = "Bearer " + api_key
-url = base_url.rstrip("/") + "/v1/chat/completions"
+url = base_url.rstrip("/") + "/v1/completions"
 
 
 def fire(_):
@@ -293,24 +294,29 @@ if [[ "$code" != "200" ]]; then
 fi
 
 # ---- 跑 bench（后台跑：PROFILE_STEPS 到了 nsys 会直接关 server，bench 剩余请求会报错，属正常）----
+# 四种 server × bench 组合统一打 /v1/completions、定长输入输出、忽略 EOS，trace 里的负载才可比：
+#   chat 接口会套 chat template，实际输入长度不再是 INPUT_LEN；
+#   vllm bench 默认不忽略 EOS（sglang bench 默认忽略），不加 --ignore-eos 输出长度对不上；
+#   --random-range-ratio 两边语义相反：vllm 是 [len·(1-r), len·(1+r)]，sglang 是 [len·r, len]，定长分别取 0 和 1。
 if [[ "$BENCH_FRAMEWORK" == "vllm" ]]; then
     vllm bench serve --backend openai --host 127.0.0.1 --port "$SERVER_PORT" \
         --model "$MODEL" --tokenizer "$TOKENIZER" \
         --dataset-name random \
-        --random-input-len "$INPUT_LEN" --random-output-len "$OUTPUT_LEN" \
+        --random-input-len "$INPUT_LEN" --random-output-len "$OUTPUT_LEN" --random-range-ratio 0 \
+        --ignore-eos \
         --max-concurrency "$CONCURRENCY" --num-prompts "$PROMPTS" \
         --save-result --result-dir "$OUT_DIR" --result-filename bench.json \
         >"${OUT_DIR}/bench.log" 2>&1 &
 else
-    SGL_BACKEND="sglang-oai-chat"
+    SGL_BACKEND="sglang-oai"
     [[ "$SERVER_FRAMEWORK" == "vllm" ]] && SGL_BACKEND="vllm"
-    python3 -m sglang.bench_serving --backend "$SGL_BACKEND" --host 127.0.0.1 --port "$SERVER_PORT" \
+    python3 -m sglang.benchmark.serving --backend "$SGL_BACKEND" --host 127.0.0.1 --port "$SERVER_PORT" \
         --model "$MODEL" --tokenizer "$TOKENIZER" \
         --dataset-name random-ids \
         --random-input-len "$INPUT_LEN" --random-output-len "$OUTPUT_LEN" --random-range-ratio 1 \
         --max-concurrency "$CONCURRENCY" --num-prompts "$PROMPTS" \
         --warmup-requests 0 \
-        --output-file "${OUT_DIR}/bench.json" \
+        --output-file "${OUT_DIR}/bench.jsonl" \
         >"${OUT_DIR}/bench.log" 2>&1 &
 fi
 BENCH_PID=$!
@@ -395,7 +401,7 @@ if (( AUTO_REPORT )); then
     if [[ -f "$SQLITE" ]]; then
         echo -e "\n── 自动分析（tools/nsys_report.py）──"
         if python3 "${SCRIPT_DIR}/nsys_report.py" "$SQLITE" -o "${OUT_DIR}/report"; then
-            tar czf "$BUNDLE" -C "$OUT_DIR" report $(cd "$OUT_DIR" && ls bench.json bench.log 2>/dev/null)
+            tar czf "$BUNDLE" -C "$OUT_DIR" report $(cd "$OUT_DIR" && ls bench.json bench.jsonl bench.log 2>/dev/null)
         else
             echo "[WARN] nsys_report.py 失败；可手动重跑：python3 ${SCRIPT_DIR}/nsys_report.py $SQLITE"
         fi

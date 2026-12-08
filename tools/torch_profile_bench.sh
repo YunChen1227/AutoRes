@@ -17,12 +17,12 @@
 #               · PROFILE_BY_STAGE=1 时 prefill（EXTEND）和 decode（DECODE）各一份
 #               · MERGE_PROFILES=1 时 rank0 额外合并出一份跨 rank 的 merged trace
 #               · SGLANG_ACTIVITIES 含 MEM 时额外 *-memory.pickle（https://pytorch.org/memory_viz 打开）
-#     vllm  : <PREFIX>_dp0_pp0_tp<rank>_dcp0_ep0_rank<rank>.<时间戳>.pt.trace.json.gz   worker（CPU+CUDA）
-#             <PREFIX>_<host>_<pid>.async_llm.<时间戳>.pt.trace.json.gz                 API server 前端（仅 CPU）
+#     vllm  : <PREFIX>_dp0_pp0_tp<rank>_pcp0_dcp0_ep0_rank<rank>.<时间戳>.pt.trace.json.gz   worker（CPU+CUDA）
+#             <host>_<pid>.async_llm.<时间戳>.pt.trace.json.gz                                API server 前端（仅 CPU）
 #             <PREFIX>_dp0_..._rank<rank>.profiler_out.txt   key_averages().table()，按 GPU 耗时排序
 #   <trace 名>.kernel_summary.csv    GPU kernel 按总耗时排序（count / total / avg / max / 占比）
 #   <trace 名>.cpu_op_summary.csv    CPU 侧 aten op 按总耗时排序
-#   server.log / bench.log / bench.json
+#   server.log / bench.log / bench.json（BENCH_FRAMEWORK=vllm）或 bench.jsonl（BENCH_FRAMEWORK=sglang）
 #   *.trace.json.gz 用 https://ui.perfetto.dev 或 chrome://tracing 打开看时间线。
 # ============================================================================
 
@@ -179,14 +179,15 @@ base_url, model, input_len, out_len, n, conc, api_key = sys.argv[1:8]
 input_len, out_len, n, conc = int(input_len), int(out_len), int(n), int(conc)
 body = json.dumps({
     "model": model,
-    "messages": [{"role": "user", "content": " ".join(["hi"] * max(input_len, 1))}],
+    "prompt": " ".join(["hi"] * max(input_len, 1)),
     "max_tokens": out_len,
     "temperature": 0.0,
+    "ignore_eos": True,
 }).encode()
 headers = {"Content-Type": "application/json"}
 if api_key:
     headers["Authorization"] = "Bearer " + api_key
-url = base_url.rstrip("/") + "/v1/chat/completions"
+url = base_url.rstrip("/") + "/v1/completions"
 
 
 def fire(_):
@@ -247,24 +248,29 @@ if [[ "$code" != "200" ]]; then
 fi
 
 # ---- 跑 bench ----
+# 四种 server × bench 组合统一打 /v1/completions、定长输入输出、忽略 EOS，trace 里的负载才可比：
+#   chat 接口会套 chat template，实际输入长度不再是 INPUT_LEN；
+#   vllm bench 默认不忽略 EOS（sglang bench 默认忽略），不加 --ignore-eos 输出长度对不上；
+#   --random-range-ratio 两边语义相反：vllm 是 [len·(1-r), len·(1+r)]，sglang 是 [len·r, len]，定长分别取 0 和 1。
 if [[ "$BENCH_FRAMEWORK" == "vllm" ]]; then
     vllm bench serve --backend openai --host 127.0.0.1 --port "$SERVER_PORT" \
         --model "$MODEL" --tokenizer "$TOKENIZER" \
         --dataset-name random \
-        --random-input-len "$INPUT_LEN" --random-output-len "$OUTPUT_LEN" \
+        --random-input-len "$INPUT_LEN" --random-output-len "$OUTPUT_LEN" --random-range-ratio 0 \
+        --ignore-eos \
         --max-concurrency "$CONCURRENCY" --num-prompts "$PROMPTS" \
         --save-result --result-dir "$OUT_DIR" --result-filename bench.json \
         2>&1 | tee "${OUT_DIR}/bench.log"
 else
-    SGL_BACKEND="sglang-oai-chat"
+    SGL_BACKEND="sglang-oai"
     [[ "$SERVER_FRAMEWORK" == "vllm" ]] && SGL_BACKEND="vllm"
-    python3 -m sglang.bench_serving --backend "$SGL_BACKEND" --host 127.0.0.1 --port "$SERVER_PORT" \
+    python3 -m sglang.benchmark.serving --backend "$SGL_BACKEND" --host 127.0.0.1 --port "$SERVER_PORT" \
         --model "$MODEL" --tokenizer "$TOKENIZER" \
         --dataset-name random-ids \
         --random-input-len "$INPUT_LEN" --random-output-len "$OUTPUT_LEN" --random-range-ratio 1 \
         --max-concurrency "$CONCURRENCY" --num-prompts "$PROMPTS" \
         --warmup-requests 0 \
-        --output-file "${OUT_DIR}/bench.json" \
+        --output-file "${OUT_DIR}/bench.jsonl" \
         2>&1 | tee "${OUT_DIR}/bench.log"
 fi
 
