@@ -8,10 +8,15 @@
 #   3. POST /start_profile → 跑一轮 bench → POST /stop_profile（或按步数自动停）
 #   4. 等 trace 落盘 → 汇总 kernel / cpu op 耗时 CSV
 #   5. 关掉 server
+#   6. tools/torch_report.py 自动分析（AUTO_REPORT=1）→ report/ + <NAME>_report.tgz
 #   只打「一个点」（单一并发 × 输入长度）：profile 文件很大，扫矩阵没意义。
 #   profiling 开销会显著拉低吞吐，bench 结果 JSON 只作参考，不要拿来对比性能。
 #
 # ★ 产物（官方文档：https://docs.pytorch.org/docs/stable/profiler.html），都在 OUT_DIR 下
+#   <NAME>_report.tgz                report/（不含 .sqlite）+ bench 结果打包（几十 MB 以内），拷回本地解压看 report/diagnosis.md
+#   report/diagnosis.md|json         自动诊断：冷启动 / 瓶颈归类 / 暴露通信 / 卡间等待 / decode 步长，带证据数字
+#   report/{full,steady,decode}/     分阶段 summary.md + timeline.svg（流水图）+ trace.json（Perfetto），同 nsys_report.py
+#   report/<目录名>.sqlite           各 rank trace 合并成的 SQLite（nsys 表结构），可直接写 SQL
 #   traces/                          server 写 trace 的目录（每个 rank 一份）
 #     sglang: <PREFIX>-<profile_id>-TP-<rank>[-EXTEND|-DECODE].trace.json.gz
 #               · PROFILE_BY_STAGE=1 时 prefill（EXTEND）和 decode（DECODE）各一份
@@ -54,7 +59,9 @@ CONCURRENCY=16
 INPUT_LEN=2048
 OUTPUT_LEN=256
 PROMPTS=32
-WARMUP_REQUESTS=4             # 预热放在 /start_profile 之前，不进 trace（打热 CUDA graph / JIT）
+# 预热放在 /start_profile 之前，不进 trace。要让 prefill / decode 各种 batch 形状都在采集前跑过
+# （否则首次 kernel 懒加载 / JIT 会混进 trace），至少 2×CONCURRENCY 条、输入长度与正式负载一致
+WARMUP_REQUESTS=$((CONCURRENCY * 2))
 WARMUP_OUTPUT_LEN=32
 
 # ── profiler 参数 ──
@@ -70,12 +77,15 @@ declare -a SGLANG_ACTIVITIES=("CPU" "GPU")   # 可加 "MEM"（显存快照 .pick
 MERGE_PROFILES=0              # 1=rank0 额外合并所有 rank 的 trace
 
 TOP_N=25                      # 汇总时终端打印的 kernel 条数
+# 采完自动跑 tools/torch_report.py：分阶段报告 + 流水图 + 自动诊断，并打包成 <NAME>_report.tgz 方便拷回
+AUTO_REPORT=1
 SERVER_READY_TIMEOUT=1800     # 等 server 起来的秒数（大模型加载 + 编译较慢）
 PROFILE_WAIT_SEC=300          # 等 trace 文件落盘的最长时间（多卡 gzip 导出较慢）
 
 # └────────────────────────────────────────────────────────────────────────┘
 
 set -o pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # 只查包在不在，不真正 import（import vllm / sglang 要拉起 torch，很慢）
 has_py_pkg() {
@@ -410,4 +420,20 @@ PYEOF
 
 stop_server
 trap - INT TERM
+
+BUNDLE="${OUT_DIR}/${NAME}_report.tgz"
+if (( AUTO_REPORT )); then
+    echo -e "\n── 自动分析（tools/torch_report.py）──"
+    if python3 "${SCRIPT_DIR}/torch_report.py" "$TRACE_DIR" -o "${OUT_DIR}/report"; then
+        tar czf "$BUNDLE" -C "$OUT_DIR" --exclude='*.sqlite' report \
+            $(cd "$OUT_DIR" && ls bench.json bench.jsonl bench.log 2>/dev/null)
+    else
+        echo "[WARN] torch_report.py 失败；可手动重跑：python3 ${SCRIPT_DIR}/torch_report.py $TRACE_DIR"
+    fi
+fi
+
 echo -e "\n[done] 结果目录：$OUT_DIR"
+if [[ -f "$BUNDLE" ]]; then
+    echo "       诊断：${OUT_DIR}/report/diagnosis.md"
+    echo "       拷回本地看（含诊断 / 分阶段 summary / 流水图 SVG / Perfetto trace）：${BUNDLE}"
+fi

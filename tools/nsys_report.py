@@ -77,6 +77,11 @@ MEMCPY_KIND = {0: "Unknown", 1: "HtoD", 2: "DtoH", 3: "HtoA", 4: "AtoH", 5: "Ato
                6: "AtoD", 7: "DtoA", 8: "DtoD", 9: "HtoH", 10: "PtoP"}
 GAP_BUCKETS = [(10_000, "<10us"), (100_000, "10-100us"), (1_000_000, "0.1-1ms"), (math.inf, ">1ms")]
 
+# 报告标题 / 采集开销提示；torch_report.py 复用本模块时会改成 torch profiler 的口径
+PROFILER = "nsys"
+PROFILE_CAVEAT = (["--cuda-graph-trace=node 会把 graph 拆成单个 kernel 记录，kernel 和 API 耗时都偏大"],
+                  ["看占比、相对变化和时间线形状；吞吐、延迟的绝对值以不开 profile 的 bench 为准"])
+
 
 def categorize(*names: str) -> str:
     text = " ".join(n for n in names if n).lower()
@@ -328,22 +333,24 @@ class Report:
 
     def step_rows(self, limit: int = 80) -> tuple[int | None, list[tuple]]:
         """一个 worker 线程上的 NVTX range，按时间排，用来认 step、挑稳态区间。
-        优先选 vLLM step range（execute_*）最多的线程，没有就选 NVTX range 最多的线程。limit=-1 不限条数。"""
+        优先选 vLLM step range（execute_*）最多的线程且只列 step（step 里嵌套的 range 不列），
+        没有就选 NVTX range 最多的线程、列全部 range。limit=-1 不限条数。"""
         if not self.db.has(NVTX_T):
             return None, []
         where, args = self.cond("e")
         text, join = self.nvtx_text_expr()
-        row = self.db.q(f'SELECT e.globalTid FROM {NVTX_T} e {join} WHERE e."end" IS NOT NULL '
-                        f"AND {text} LIKE 'execute_%'{where} "
-                        f'GROUP BY e.globalTid ORDER BY COUNT(*) DESC LIMIT 1', args).fetchone()
+        step_only = f" AND {text} LIKE 'execute_%'"
+        row = self.db.q(f'SELECT e.globalTid FROM {NVTX_T} e {join} WHERE e."end" IS NOT NULL'
+                        f'{step_only}{where} GROUP BY e.globalTid ORDER BY COUNT(*) DESC LIMIT 1', args).fetchone()
         if row is None:
+            step_only = ""
             row = self.db.q(f'SELECT e.globalTid FROM {NVTX_T} e WHERE e."end" IS NOT NULL{where} '
                             f'GROUP BY e.globalTid ORDER BY COUNT(*) DESC LIMIT 1', args).fetchone()
         if row is None:
             return None, []
         rows = self.db.q(f'SELECT e.start, e."end", {text} FROM {NVTX_T} e {join} '
-                         f'WHERE e.globalTid = ? AND e."end" IS NOT NULL{where} ORDER BY e.start LIMIT ?',
-                         (row[0], *args, limit)).fetchall()
+                         f'WHERE e.globalTid = ? AND e."end" IS NOT NULL{step_only}{where} '
+                         f'ORDER BY e.start LIMIT ?', (row[0], *args, limit)).fetchall()
         return row[0], rows
 
     # ---------------- 时间窗内的明细（甘特图 / trace 用） ----------------
@@ -448,7 +455,7 @@ class Report:
         cap = self.b - self.a
         scope = ("整个采集窗口（首个 kernel 开始 → 最后一个 kernel 结束）" if self.rng is None else
                  f"--range-ms {self.range_ms[0]:g}:{self.range_ms[1]:g} 内开始的事件")
-        L = [f"# nsys 核心耗时分析：{os.path.basename(src)}", "",
+        L = [f"# {PROFILER} 核心耗时分析：{os.path.basename(src)}", "",
              f"- 分析区间：{self.rel_ms(self.a):,.1f} – {self.rel_ms(self.b):,.1f} ms，共 {fmt_ms(cap)} ms"
              f"（{scope}；时间相对整份报告第一个 kernel）",
              f"- GPU 数：{len(devs)}，kernel 总数：{sum(d.count for d in devs):,}，"
@@ -549,10 +556,16 @@ class Report:
 
 
 def pick_window(rep: Report, start_ms: float | None, length_ms: float) -> tuple[int, int]:
-    """起点相对整份报告第一个 kernel；不给起点时取分析区间正中。"""
+    """起点相对整份报告第一个 kernel；不给起点时以分析区间里排在中间的那个 kernel 为中心
+    （按时间取正中可能落进空白段，比如 sglang 分 EXTEND / DECODE 两段采集时中间的间隔）。"""
     length = int(length_ms * 1e6)
     if start_ms is None:
-        w0 = rep.a + max((rep.b - rep.a - length) // 2, 0)
+        where, args = rep.cond()
+        n = rep.db.q(f"SELECT COUNT(*) FROM {KERNEL_T} WHERE 1=1{where}", args).fetchone()[0]
+        mid = rep.db.q(f"SELECT start FROM {KERNEL_T} WHERE 1=1{where} ORDER BY start LIMIT 1 OFFSET ?",
+                       (*args, n // 2)).fetchone()
+        center = mid[0] if mid else (rep.a + rep.b) // 2
+        w0 = min(max(center - length // 2, rep.a), max(rep.b - length, rep.a))
         return w0, min(w0 + length, rep.b)
     w0 = rep.t0 + int(start_ms * 1e6)
     return w0, w0 + length
@@ -779,7 +792,7 @@ def run_phase(db: Db, args, src: str, out_dir: str, range_ms: tuple[float, float
     busiest = sorted(cpu_lanes.items(), key=lambda kv: -sum(e - s for s, e, _, _ in kv[1]))[: args.cpu_lanes]
     lanes += [(rep.thread_label(gtid), evs) for gtid, evs in busiest]
     a_ms, b_ms = rep.rel_ms(w0), rep.rel_ms(w1)
-    n_rect = render_svg(os.path.join(out_dir, "timeline.svg"), f"nsys 时间线：{stem}",
+    n_rect = render_svg(os.path.join(out_dir, "timeline.svg"), f"{PROFILER} 时间线：{stem}",
                         f"窗口 {a_ms:.3f} – {b_ms:.3f} ms（相对采集开始）｜鼠标悬停色块看 kernel 名和耗时",
                         rep.t0, w0, w1, lanes)
     print(f"  timeline.svg：{len(lanes)} 条泳道，{n_rect:,} 个色块")
@@ -924,9 +937,7 @@ def diagnose(phases: dict[str, dict], cold: dict | None, dec: dict | None, steps
             out.append(_finding("信息", "decode 步长", ev, []))
 
     # R6 采集开销
-    out.append(_finding("信息", "数字是在 nsys 采集下测的", [
-        "--cuda-graph-trace=node 会把 graph 拆成单个 kernel 记录，kernel 和 API 耗时都偏大",
-    ], ["看占比、相对变化和时间线形状；吞吐、延迟的绝对值以不开 profile 的 bench 为准"]))
+    out.append(_finding("信息", f"数字是在 {PROFILER} 采集下测的", *PROFILE_CAVEAT))
     return out
 
 
@@ -957,7 +968,7 @@ def write_diagnosis(out_dir: str, src: str, phases: dict[str, dict], cold: dict 
     with open(os.path.join(out_dir, "diagnosis.json"), "w") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
-    L = [f"# nsys 自动诊断：{os.path.basename(src)}", ""]
+    L = [f"# {PROFILER} 自动诊断：{os.path.basename(src)}", ""]
     L.append("## 结论")
     L.append("")
     for i, fd in enumerate(sorted(findings, key=lambda x: x["level"] != "问题"), 1):
@@ -990,11 +1001,7 @@ def write_diagnosis(out_dir: str, src: str, phases: dict[str, dict], cold: dict 
         f.write("\n".join(L) + "\n")
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(
-        description="nsys SQLite → 分阶段报告（summary.md / timeline.svg / trace.json）+ 自动诊断（diagnosis.md/json）")
-    ap.add_argument("sqlite", help="nsys 导出的 .sqlite")
-    ap.add_argument("-o", "--out-dir", help="输出目录，默认 <sqlite 同目录>/<NAME>_report")
+def add_report_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--top", type=int, default=30, help="Top kernel / API / NVTX 条数")
     ap.add_argument("--range-ms", help="手动模式：只分析这段（相对第一个 kernel），如 3150:3590；"
                                        "不给就自动分 full / steady / decode 三段并出诊断")
@@ -1006,19 +1013,11 @@ def main() -> None:
     ap.add_argument("--cpu-lanes", type=int, default=8, help="SVG 里画几条 CPU 线程（按窗口内 CUDA API 耗时取前 N）")
     ap.add_argument("--trace-start-ms", type=float, help="trace.json 窗口起点，默认自动")
     ap.add_argument("--trace-ms", type=float, default=1000.0, help="trace.json 窗口长度上限 ms；<=0 不生成")
-    args = ap.parse_args()
 
-    src = args.sqlite
-    if src.endswith(".nsys-rep"):
-        sys.exit(f"[ERR] 需要 SQLite。先导出：nsys export --type sqlite --output {src[:-9]}.sqlite {src}")
-    if not os.path.isfile(src):
-        sys.exit(f"[ERR] 找不到 {src}")
-    stem = os.path.splitext(os.path.basename(src))[0]
-    out_dir = args.out_dir or os.path.join(os.path.dirname(os.path.abspath(src)), f"{stem}_report")
+
+def analyze(args, db: Db, src: str, out_dir: str) -> None:
+    """自动模式：full / steady / decode 分阶段报告 + diagnosis；给了 --range-ms 就只出一个目录。"""
     os.makedirs(out_dir, exist_ok=True)
-    db = Db(src)
-    print(f"[load] {src}")
-
     if args.range_ms:
         try:
             lo, hi = (float(x) for x in args.range_ms.split(":"))
@@ -1066,6 +1065,25 @@ def main() -> None:
     for fd in findings:
         print(f"  【{fd['level']}】{fd['title']}")
     print(f"[done] {out_dir}/diagnosis.md")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="nsys SQLite → 分阶段报告（summary.md / timeline.svg / trace.json）+ 自动诊断（diagnosis.md/json）")
+    ap.add_argument("sqlite", help="nsys 导出的 .sqlite")
+    ap.add_argument("-o", "--out-dir", help="输出目录，默认 <sqlite 同目录>/<NAME>_report")
+    add_report_args(ap)
+    args = ap.parse_args()
+
+    src = args.sqlite
+    if src.endswith(".nsys-rep"):
+        sys.exit(f"[ERR] 需要 SQLite。先导出：nsys export --type sqlite --output {src[:-9]}.sqlite {src}")
+    if not os.path.isfile(src):
+        sys.exit(f"[ERR] 找不到 {src}")
+    stem = os.path.splitext(os.path.basename(src))[0]
+    out_dir = args.out_dir or os.path.join(os.path.dirname(os.path.abspath(src)), f"{stem}_report")
+    print(f"[load] {src}")
+    analyze(args, Db(src), src, out_dir)
 
 
 if __name__ == "__main__":

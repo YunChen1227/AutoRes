@@ -1,18 +1,21 @@
 ---
 name: nsys-profiling
 description: >-
-  Profile sglang / vLLM serving with Nsight Systems on a GPU machine without GUI,
-  then auto-analyze the nsys SQLite into per-phase reports, a Gantt chart
-  (SVG / Perfetto trace) and rule-based diagnosis. Use when the user mentions
-  nsys, Nsight Systems, profile, 采样, 甘特图, 时间线, kernel 耗时, GPU 忙碌率,
-  空泡, 通信暴露, .nsys-rep, .sqlite, or nsys_profile_bench.sh.
+  Profile sglang / vLLM serving with Nsight Systems or torch.profiler on a GPU
+  machine without GUI, then auto-analyze into per-phase reports, a Gantt /
+  pipeline chart (SVG / Perfetto trace) and rule-based diagnosis. Use when the
+  user mentions nsys, Nsight Systems, torch profiler, profile, 采样, 甘特图,
+  流水图, 时间线, kernel 耗时, GPU 忙碌率, 空泡, 通信暴露, .nsys-rep, .sqlite,
+  .trace.json.gz, nsys_profile_bench.sh, or torch_profile_bench.sh.
 ---
 
-# nsys 性能分析：采样 → 报告 → 甘特图 → 自动诊断
+# GPU 性能分析（nsys / torch profiler）：采样 → 报告 → 甘特图 → 自动诊断
 
-**代码（单一实现）**
+**代码（单一实现，两种采样器共用一套分析）**
 - `tools/nsys_profile_bench.sh`：在 GPU 机器上一键跑。在 nsys 下拉起 server（sglang / vLLM 自动识别），预热后开始 profile，跑 bench，导出 SQLite，自动分析，最后打包。
 - `tools/nsys_report.py`：只依赖标准库。SQLite → 分阶段 `summary.md` / `timeline.svg` / `trace.json` + `diagnosis.md` / `diagnosis.json`。
+- `tools/torch_profile_bench.sh`：同上，但用 torch.profiler 采样，每个 rank 出一份 `*.trace.json.gz`。
+- `tools/torch_report.py`：把各 rank 的 torch trace 合成 nsys 表结构的 SQLite，再调用 `nsys_report.analyze()`。产物、阶段切分和诊断规则与 nsys 完全一致，见下方“torch profiler 路径”。
 
 **分工**：冷启动识别、阶段切分、指标计算和规则判断都在代码里，Agent 只负责配置、解读和给下一步建议。
 **所有数字必须来自脚本输出（diagnosis.json / summary.md），不得手算、不得凭印象估。**
@@ -26,9 +29,9 @@ description: >-
 ## 工作流
 
 ```
-[1] 改配置：nsys_profile_bench.sh 配置区（模型、TP、EXTRA_ARGS、负载点）
-[2] 给用户命令：bash tools/nsys_profile_bench.sh（GPU 机器上跑）
-[3] 用户拷回 <OUT_DIR>/<NAME>_report.tgz（或 .sqlite），本地解压
+[1] 改配置：nsys_profile_bench.sh 或 torch_profile_bench.sh 配置区（模型、TP、EXTRA_ARGS、负载点）
+[2] 给用户命令：bash tools/<nsys|torch>_profile_bench.sh（GPU 机器上跑）
+[3] 用户拷回 <OUT_DIR>/<NAME>_report.tgz（或 .sqlite / traces/），本地解压
 [4] 读 report/diagnosis.md + diagnosis.json；需要细节再看 report/<phase>/summary.md
 [5] 按下方模板汇报：先结论，再证据，再下一步
 ```
@@ -91,6 +94,37 @@ report/
 `python3 tools/nsys_report.py X.sqlite --range-ms A:B -o X_custom`。
 换甘特图窗口用 `--svg-start-ms` / `--svg-ms`，只画部分卡用 `--gpus 0,1`。
 
+## torch profiler 路径
+
+配置区和 nsys 脚本相同（框架自动识别、`TP_SIZE`、`*_EXTRA_ARGS`、负载点、`WARMUP_REQUESTS`、`AUTO_REPORT`），另有这些专属参数：
+
+| 变量 | 说明 |
+|---|---|
+| `PROFILE_STEPS` | 默认 20。prefill 和混合 step 一个就要几百 ms，20 个 step 里纯 decode 往往只有十几个；decode 段少于 5 个 step 就不会生成 decode/，这时调大到 40~60 |
+| `RECORD_SHAPES` / `WITH_STACK` | 打开后 CPU 开销和文件体积都会变大；只看 GPU 时间线时可以关掉 |
+| `PROFILE_BY_STAGE`（sglang） | prefill（EXTEND）和 decode（DECODE）各出一份 trace，`torch_report.py` 会合到同一张卡上 |
+| `MERGE_PROFILES`（sglang） | merged trace 和单 rank trace 内容重复，分析时自动跳过 |
+
+GPU 机器上的命令：
+
+```bash
+cd <AutoRes 目录>
+bash tools/torch_profile_bench.sh
+# 结束时打印 <OUT_DIR>/report/diagnosis.md 和 <OUT_DIR>/<NAME>_report.tgz
+```
+
+用户拷回的是整个结果目录（或 `traces/`）而不是 tgz 时，本地跑：
+
+```bash
+python3 tools/torch_report.py <OUT_DIR>/traces              # 产物在 <OUT_DIR>/report/
+```
+
+与 nsys 的差异：
+- 输入是每个 rank 一份的 Chrome trace。同一台机器上各 rank 共用时钟，可以直接对齐；如果各 rank 第一个 kernel 相差超过 1 s，脚本会警告（多机 trace），这时不要做卡间对比。
+- NVTX 表放的是 `user_annotation`（vLLM step、`CompiledFxGraph` 等 record_function 区间），不含 `aten::*`。CPU 算子耗时看 `*.cpu_op_summary.csv`。
+- vLLM 的前端 trace（`*.async_llm.*`）没有 kernel，会自动跳过。
+- `report/<目录名>.sqlite` 是转换结果，可以直接写 SQL；trace 没变时会复用，加 `--rebuild` 强制重建。打包的 tgz 不含它。
+
 ## 诊断规则（代码实现，Agent 照读）
 
 | 规则 | 触发条件 | 含义 |
@@ -141,3 +175,5 @@ report/
 | full 忙碌率很低、通信有几十 ms 的长尾 | 多半是冷启动，看 steady/decode，下次加大 `WARMUP_REQUESTS` |
 | kernel 耗时比线上 bench 慢 | `--cuda-graph-trace=node` 的采集开销，属正常 |
 | 报告太大 | 调小 `PROFILE_STEPS`，或者用 `NSYS_CUDA_GRAPH_TRACE=graph`（但看不到 graph 内 kernel） |
+| 用户给的包里没有 trace（例如 `AutoRes-<commit>.tar.gz`） | 那是仓库源码快照，不是采样结果。让用户打包 `profile_torch_*` / `profile_nsys_*` 结果目录，或者直接拷 `<NAME>_report.tgz` |
+| torch 报告没有 decode/ | 采到的纯 decode step 少于 5 个：调大 `PROFILE_STEPS`；sglang 没有 vLLM step 标注，本来就不会有 decode/ |
