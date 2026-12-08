@@ -1,0 +1,343 @@
+#!/bin/bash
+# ============================================================================
+# Nsight Systems 采样脚本（H20 本机一键跑，探索用，不入库、不调 to_csv）
+#
+# ★ 一个脚本走完全流程，直接在 H20 机器上执行：
+#   nsys 必须是 server 的父进程才能抓到 CUDA / NVTX / OS runtime，所以本脚本
+#   在 nsys 底下拉起 server → 开始 profile → 跑 bench → 结束 profile → 出报告。
+#   一次只采一个负载点，跑完 server 会被 nsys 关掉（capture-range-end=stop-shutdown）。
+#
+# ★ 流程（官方文档：https://docs.nvidia.com/nsight-systems/UserGuide/index.html）
+#   1. nsys profile --capture-range=cudaProfilerApi ... <server 启动命令> &
+#        server 起来时 nsys 只挂着不采集，CUDA graph capture / 加载权重都不进报告
+#   2. 等 /health 通 → 预热（不采）
+#   3. POST /start_profile → server 内调 cudaProfilerStart() → nsys 开始采集
+#        sglang: activities=["CUDA_PROFILER"]（只有 base GPU 那个 rank 调 start/stop）
+#        vllm  : server 带 --profiler-config.profiler cuda，所有 worker 调 start/stop
+#   4. 跑一轮 bench
+#   5. POST /stop_profile（或 PROFILE_STEPS 到了自动停）→ cudaProfilerStop()
+#        → nsys 结束采集、关 server、写 .nsys-rep
+#   6. nsys stats 导出 CSV 汇总 + SQLite
+#
+# ★ 产物（都在 OUT_DIR 下）
+#   <NAME>.nsys-rep                 完整时间线报告 → 拷回本地用 Nsight Systems GUI 打开
+#                                   （CPU 线程 / CUDA API / kernel / memcpy / NVTX / NCCL 都在一条时间轴上）
+#   <NAME>.sqlite                   nsys stats 自动导出的 SQLite，可直接写 SQL 分析
+#   <NAME>_cuda_gpu_kern_sum.csv    GPU kernel 汇总：Time% / Total / Instances / Avg / Med / Min / Max / StdDev / Name
+#   <NAME>_cuda_api_sum.csv         CUDA API 汇总（cudaLaunchKernel / cudaGraphLaunch / cudaMemcpyAsync ...）
+#   <NAME>_cuda_gpu_mem_time_sum.csv  GPU memcpy / memset 按耗时汇总（H2D / D2H / D2D）
+#   <NAME>_cuda_gpu_mem_size_sum.csv  GPU memcpy / memset 按数据量汇总
+#   <NAME>_nvtx_sum.csv             NVTX range 汇总（CPU 侧耗时；开 NVTX_LAYERWISE 后能看到每层）
+#   <NAME>_nvtx_gpu_proj_sum.csv    NVTX range 投影到 GPU 上的耗时（每层在 GPU 上真正花了多久）
+#   <NAME>_osrt_sum.csv             OS runtime 汇总（pthread 锁 / poll / read / write ...）
+#   server.log / bench.log / bench.json   server 输出、bench 输出（bench 数字带采集开销，仅参考）
+#
+# ★ 前置条件
+#   · 本机装了 nsys（`nsys --version`；H20 是 Hopper，建议 2024.x 及以上）。
+#   · sglang 新版 /start_profile 必须带 admin key：ADMIN_API_KEY 留空时脚本自动生成一个并传给 server。
+# ============================================================================
+
+# ┌──────────────────────── 配置区（改这里，不再传参）────────────────────────┐
+SERVER_FRAMEWORK="sglang"     # 被采样的 server： sglang | vllm（由本脚本在 nsys 下拉起）
+BENCH_FRAMEWORK="sglang"      # 压测工具框架： sglang | vllm（只用来打负载）
+
+MODEL_PATH="/mnt/pvc/pvc-sfe-platform-id10001749-vol633083-prd/llm_model/DeepSeek-V4-Flash-w8a8-mtp"
+MODEL="deepseek_v4"           # served-model-name
+TOKENIZER="$MODEL_PATH"
+SERVER_PORT=30000
+# 除模型路径 / 端口 / served-model-name / profiler 开关外的 server 参数（照搬生产启动命令）
+declare -a SERVER_EXTRA_ARGS=(--tp-size 8)
+# 例（vllm）：declare -a SERVER_EXTRA_ARGS=(--tensor-parallel-size 8 --max-model-len 32768)
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
+
+API_KEY=""
+ADMIN_API_KEY=""              # sglang 专用；留空自动生成
+
+# ── 采样负载：只打一个点 ──
+CONCURRENCY=16
+INPUT_LEN=2048
+OUTPUT_LEN=256
+PROMPTS=32
+WARMUP_REQUESTS=4
+WARMUP_OUTPUT_LEN=32
+
+# ── nsys 参数 ──
+NSYS_BIN="nsys"
+NSYS_TRACE="cuda,nvtx,osrt"   # 多机多卡想看通信可加 ,cublas,cudnn；ucx/nccl 依 nsys 版本而定
+# CUDA graph 粒度：node=图内每个 kernel 单独可见（开销大，但 decode 走 CUDA graph 时不开就只看到一整块 graph）
+#                  graph=整张图一个块（开销小）
+NSYS_CUDA_GRAPH_TRACE="node"
+NSYS_SAMPLE="none"            # CPU 采样：none | process-tree（开了报告会大很多）
+# 其它 nsys profile 参数。H20 可加 (--gpu-metrics-devices=all) 采 SM 占用 / 显存带宽 / NVLink 吞吐
+#   时间线（需 root 或 NVreg_RestrictProfilingToAdminUsers=0）
+NSYS_EXTRA_ARGS=()
+# 层级 NVTX：sglang --enable-layerwise-nvtx-marker / vllm --enable-layerwise-nvtx-tracing。
+#   注意：CUDA graph 回放的 kernel 不会带 NVTX，想看每层耗时通常要同时关掉 CUDA graph
+#   （sglang --disable-cuda-graph / vllm --enforce-eager），但这样 decode 性能就不代表线上了。
+NVTX_LAYERWISE=0
+# 采 N 个 forward step 后自动停（sglang num_steps / vllm max_iterations）；留空 = 覆盖整轮 bench
+PROFILE_STEPS=50
+declare -a NSYS_STATS_REPORTS=(cuda_gpu_kern_sum cuda_api_sum cuda_gpu_mem_time_sum
+                               cuda_gpu_mem_size_sum nvtx_sum nvtx_gpu_proj_sum osrt_sum)
+TOP_N=25
+
+SERVER_READY_TIMEOUT=1800     # 等 server 起来的秒数（大模型加载 + 编译较慢）
+REPORT_WAIT_TIMEOUT=1800      # 等 nsys 写完报告的秒数
+
+NAME="${SERVER_FRAMEWORK}_c${CONCURRENCY}_i${INPUT_LEN}_o${OUTPUT_LEN}"
+OUT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/profile_nsys_$(date +%Y%m%d_%H%M%S)"
+# └────────────────────────────────────────────────────────────────────────┘
+
+set -o pipefail
+BASE_URL="http://127.0.0.1:${SERVER_PORT}"
+REPORT="${OUT_DIR}/${NAME}.nsys-rep"
+
+command -v "$NSYS_BIN" >/dev/null 2>&1 || { echo "[ERR] 找不到 nsys（NSYS_BIN=$NSYS_BIN）" >&2; exit 1; }
+GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)"
+[[ -n "$GPU_NAME" ]] || { echo "[ERR] nvidia-smi 不可用，本脚本需在 H20 机器上执行" >&2; exit 1; }
+[[ "$GPU_NAME" == *H20* ]] || echo "[WARN] 当前 GPU 是 '$GPU_NAME'，不是 H20（脚本仍会继续）"
+if curl -s -o /dev/null --max-time 2 "${BASE_URL}/health"; then
+    echo "[ERR] ${BASE_URL} 已有服务在跑；本脚本要自己在 nsys 下拉起 server，请换 SERVER_PORT" >&2
+    exit 1
+fi
+mkdir -p "$OUT_DIR"
+
+if [[ "$SERVER_FRAMEWORK" == "sglang" && -z "$ADMIN_API_KEY" ]]; then
+    ADMIN_API_KEY="autores-$(date +%s)-$RANDOM"
+fi
+[[ -n "$API_KEY" ]] && export OPENAI_API_KEY="$API_KEY"
+PROFILE_AUTH=()
+if [[ -n "$ADMIN_API_KEY" ]]; then
+    PROFILE_AUTH=(-H "Authorization: Bearer ${ADMIN_API_KEY}")
+elif [[ -n "$API_KEY" ]]; then
+    PROFILE_AUTH=(-H "Authorization: Bearer ${API_KEY}")
+fi
+
+# ---- server 启动命令 ----
+if [[ "$SERVER_FRAMEWORK" == "vllm" ]]; then
+    # fork 出来的 worker 在 nsys 下可能抓不全，vllm 官方建议 spawn
+    export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    SERVER_CMD=(vllm serve "$MODEL_PATH" --served-model-name "$MODEL"
+                --host 127.0.0.1 --port "$SERVER_PORT"
+                --profiler-config.profiler cuda)
+    [[ "$NVTX_LAYERWISE" == "1" ]] && SERVER_CMD+=(--enable-layerwise-nvtx-tracing)
+    [[ -n "$API_KEY" ]] && SERVER_CMD+=(--api-key "$API_KEY")
+else
+    SERVER_CMD=(python3 -m sglang.launch_server --model-path "$MODEL_PATH" --served-model-name "$MODEL"
+                --host 127.0.0.1 --port "$SERVER_PORT"
+                --admin-api-key "$ADMIN_API_KEY")
+    [[ "$NVTX_LAYERWISE" == "1" ]] && SERVER_CMD+=(--enable-layerwise-nvtx-marker)
+    [[ -n "$API_KEY" ]] && SERVER_CMD+=(--api-key "$API_KEY")
+fi
+SERVER_CMD+=("${SERVER_EXTRA_ARGS[@]}")
+
+NSYS_CMD=("$NSYS_BIN" profile
+          --trace="$NSYS_TRACE"
+          --trace-fork-before-exec=true
+          --cuda-graph-trace="$NSYS_CUDA_GRAPH_TRACE"
+          --sample="$NSYS_SAMPLE"
+          --capture-range=cudaProfilerApi
+          --capture-range-end=stop-shutdown
+          --output="${REPORT%.nsys-rep}"
+          --force-overwrite=true
+          "${NSYS_EXTRA_ARGS[@]}")
+
+echo "================= nsys profile 配置 ================="
+echo "  GPU              = $GPU_NAME  (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES)"
+echo "  SERVER / BENCH   = $SERVER_FRAMEWORK / $BENCH_FRAMEWORK"
+echo "  负载             = concurrency=$CONCURRENCY input=$INPUT_LEN output=$OUTPUT_LEN prompts=$PROMPTS"
+echo "  PROFILE_STEPS    = ${PROFILE_STEPS:-<空，覆盖整轮 bench>}"
+echo "  nsys             = $($NSYS_BIN --version 2>/dev/null | head -1)"
+echo "  OUT_DIR          = $OUT_DIR"
+echo "  启动命令         = ${NSYS_CMD[*]} \\"
+echo "                       ${SERVER_CMD[*]}"
+echo "======================================================"
+
+# setsid 让 nsys + server 自成进程组，异常退出时整组 kill，TP worker 不会残留占卡
+setsid "${NSYS_CMD[@]}" "${SERVER_CMD[@]}" >"${OUT_DIR}/server.log" 2>&1 &
+NSYS_PID=$!
+BENCH_PID=""
+
+# 正常路径由 nsys 自己关 server；这里只处理中断 / 超时：先 INT 让 nsys 尽量落盘，再整组清掉
+cleanup() {
+    [[ -n "$BENCH_PID" ]] && kill "$BENCH_PID" 2>/dev/null
+    kill -0 "$NSYS_PID" 2>/dev/null || return 0
+    echo "[cleanup] 结束 nsys 及 server（pgid=$NSYS_PID）"
+    kill -INT "$NSYS_PID" 2>/dev/null
+    for _ in $(seq 1 120); do
+        kill -0 "$NSYS_PID" 2>/dev/null || break
+        sleep 1
+    done
+    kill -KILL -- "-$NSYS_PID" 2>/dev/null
+}
+trap 'cleanup; exit 130' INT TERM
+
+# ---- 等 server 就绪 ----
+echo "[server] 等待 ${BASE_URL}/health（日志：${OUT_DIR}/server.log）"
+deadline=$(( $(date +%s) + SERVER_READY_TIMEOUT ))
+until curl -sf -o /dev/null --max-time 5 "${BASE_URL}/health"; do
+    if ! kill -0 "$NSYS_PID" 2>/dev/null; then
+        echo "[ERR] server / nsys 已退出，最后 40 行日志：" >&2
+        tail -n 40 "${OUT_DIR}/server.log" >&2
+        exit 1
+    fi
+    if (( $(date +%s) > deadline )); then
+        echo "[ERR] ${SERVER_READY_TIMEOUT}s 内 server 未就绪" >&2
+        cleanup; exit 1
+    fi
+    sleep 10
+done
+echo "[server] 就绪"
+
+# ---- 预热（cudaProfilerStart 之前，不进报告）----
+if (( WARMUP_REQUESTS > 0 )); then
+    echo "[warmup] ${WARMUP_REQUESTS} 条"
+    python3 - "$BASE_URL" "$MODEL" "$INPUT_LEN" "$WARMUP_OUTPUT_LEN" \
+             "$WARMUP_REQUESTS" "$CONCURRENCY" "${API_KEY}" <<'PYEOF'
+import json
+import sys
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+base_url, model, input_len, out_len, n, conc, api_key = sys.argv[1:8]
+input_len, out_len, n, conc = int(input_len), int(out_len), int(n), int(conc)
+body = json.dumps({
+    "model": model,
+    "messages": [{"role": "user", "content": " ".join(["hi"] * max(input_len, 1))}],
+    "max_tokens": out_len,
+    "temperature": 0.0,
+}).encode()
+headers = {"Content-Type": "application/json"}
+if api_key:
+    headers["Authorization"] = "Bearer " + api_key
+url = base_url.rstrip("/") + "/v1/chat/completions"
+
+
+def fire(_):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers), timeout=3600) as r:
+            r.read()
+        return True
+    except Exception as exc:
+        print(f"[WARN] warmup 请求失败: {exc}")
+        return False
+
+
+with ThreadPoolExecutor(max_workers=max(min(conc, n), 1)) as pool:
+    print(f"[warmup] 成功 {sum(pool.map(fire, range(n)))}/{n}")
+PYEOF
+fi
+
+# ---- 开始采集 ----
+if [[ "$SERVER_FRAMEWORK" == "sglang" ]]; then
+    START_BODY='{"activities": ["CUDA_PROFILER"]'
+    [[ -n "$PROFILE_STEPS" ]] && START_BODY+=", \"num_steps\": ${PROFILE_STEPS}"
+    START_BODY+='}'
+else
+    START_BODY='{'
+    [[ -n "$PROFILE_STEPS" ]] && START_BODY+="\"max_iterations\": ${PROFILE_STEPS}"
+    START_BODY+='}'
+fi
+echo "[profile] POST /start_profile  body=$START_BODY"
+code=$(curl -s -o "${OUT_DIR}/start_profile.resp" -w '%{http_code}' "${PROFILE_AUTH[@]}" \
+       -H "Content-Type: application/json" -X POST "${BASE_URL}/start_profile" -d "$START_BODY")
+if [[ "$code" != "200" ]]; then
+    echo "[ERR] /start_profile 返回 HTTP $code: $(head -c 500 "${OUT_DIR}/start_profile.resp")" >&2
+    cleanup; exit 1
+fi
+
+# ---- 跑 bench（后台跑：PROFILE_STEPS 到了 nsys 会直接关 server，bench 剩余请求会报错，属正常）----
+if [[ "$BENCH_FRAMEWORK" == "vllm" ]]; then
+    vllm bench serve --backend openai --host 127.0.0.1 --port "$SERVER_PORT" \
+        --model "$MODEL" --tokenizer "$TOKENIZER" \
+        --dataset-name random \
+        --random-input-len "$INPUT_LEN" --random-output-len "$OUTPUT_LEN" \
+        --max-concurrency "$CONCURRENCY" --num-prompts "$PROMPTS" \
+        --save-result --result-dir "$OUT_DIR" --result-filename bench.json \
+        >"${OUT_DIR}/bench.log" 2>&1 &
+else
+    SGL_BACKEND="sglang-oai-chat"
+    [[ "$SERVER_FRAMEWORK" == "vllm" ]] && SGL_BACKEND="vllm"
+    python3 -m sglang.bench_serving --backend "$SGL_BACKEND" --host 127.0.0.1 --port "$SERVER_PORT" \
+        --model "$MODEL" --tokenizer "$TOKENIZER" \
+        --dataset-name random-ids \
+        --random-input-len "$INPUT_LEN" --random-output-len "$OUTPUT_LEN" --random-range-ratio 1 \
+        --max-concurrency "$CONCURRENCY" --num-prompts "$PROMPTS" \
+        --warmup-requests 0 \
+        --output-file "${OUT_DIR}/bench.json" \
+        >"${OUT_DIR}/bench.log" 2>&1 &
+fi
+BENCH_PID=$!
+echo "[bench] 已启动（pid=$BENCH_PID，日志：${OUT_DIR}/bench.log）"
+
+# bench 先跑完 → 主动 stop；nsys 先退出（步数到了）→ 杀掉 bench
+while kill -0 "$BENCH_PID" 2>/dev/null && kill -0 "$NSYS_PID" 2>/dev/null; do
+    sleep 2
+done
+if kill -0 "$NSYS_PID" 2>/dev/null; then
+    echo "[bench] 完成"
+    BENCH_PID=""
+    echo "[profile] POST /stop_profile"
+    curl -s -o "${OUT_DIR}/stop_profile.resp" "${PROFILE_AUTH[@]}" -X POST "${BASE_URL}/stop_profile" >/dev/null
+else
+    echo "[bench] PROFILE_STEPS=${PROFILE_STEPS} 已采满，nsys 已关闭 server，终止 bench"
+    kill "$BENCH_PID" 2>/dev/null
+    BENCH_PID=""
+fi
+
+# ---- 等 nsys 写完报告 ----
+echo "[nsys] 等待报告生成（大报告可能要几分钟）..."
+deadline=$(( $(date +%s) + REPORT_WAIT_TIMEOUT ))
+while kill -0 "$NSYS_PID" 2>/dev/null; do
+    if (( $(date +%s) > deadline )); then
+        echo "[ERR] ${REPORT_WAIT_TIMEOUT}s 内 nsys 未退出，手动检查 ${OUT_DIR}/server.log" >&2
+        cleanup; exit 1
+    fi
+    sleep 5
+done
+trap - INT TERM
+# nsys 退出后 server 的孤儿 worker（极少见）一并清掉，避免占卡
+kill -KILL -- "-$NSYS_PID" 2>/dev/null
+
+if [[ ! -f "$REPORT" ]]; then
+    # 极少数情况下只留下中间文件 .qdstrm，需用同版本 nsys import 转换
+    QDSTRM="$(ls "${OUT_DIR}"/*.qdstrm 2>/dev/null | head -1)"
+    if [[ -n "$QDSTRM" ]]; then
+        echo "[nsys] 只找到 $QDSTRM，尝试 nsys import"
+        "$NSYS_BIN" import --input-file "$QDSTRM" --output-file "$REPORT" --force-overwrite=true
+    fi
+fi
+if [[ ! -f "$REPORT" ]]; then
+    echo "[ERR] 没有生成 $REPORT。常见原因：/start_profile 没真正触发 cudaProfilerStart" >&2
+    echo "      （sglang 未识别 CUDA_PROFILER / vllm 未带 --profiler-config.profiler cuda），见 server.log" >&2
+    exit 1
+fi
+
+# ---- nsys stats：导出 SQLite + 每个报告一份 CSV ----
+echo "[nsys] nsys stats → CSV"
+STATS_ARGS=()
+for r in "${NSYS_STATS_REPORTS[@]}"; do STATS_ARGS+=(--report "$r"); done
+"$NSYS_BIN" stats "${STATS_ARGS[@]}" --format csv --output "${OUT_DIR}/${NAME}" \
+    --force-export=true "$REPORT" >"${OUT_DIR}/nsys_stats.log" 2>&1 \
+    || echo "[WARN] nsys stats 有报告失败（某类事件没采到时属正常），见 ${OUT_DIR}/nsys_stats.log"
+
+KERN_CSV="${OUT_DIR}/${NAME}_cuda_gpu_kern_sum.csv"
+if [[ -f "$KERN_CSV" ]]; then
+    echo -e "\n── GPU kernel Top ${TOP_N}（${KERN_CSV}）──"
+    python3 - "$KERN_CSV" "$TOP_N" <<'PYEOF'
+import csv
+import sys
+
+path, top_n = sys.argv[1], int(sys.argv[2])
+with open(path, newline="", encoding="utf-8") as fh:
+    rows = list(csv.DictReader(fh))
+print(f"{'Time%':>6} {'Total(ms)':>10} {'Count':>8} {'Avg(us)':>9}  Name")
+for r in rows[:top_n]:
+    print(f"{float(r['Time (%)']):6.2f} {float(r['Total Time (ns)']) / 1e6:10.2f} "
+          f"{int(r['Instances']):8d} {float(r['Avg (ns)']) / 1e3:9.1f}  {r['Name'][:110]}")
+PYEOF
+fi
+
+echo -e "\n================= 生成的文件 ================="
+ls -lh "$OUT_DIR"
+echo -e "\n[done] 把 ${REPORT} 拷回本地，用 Nsight Systems GUI 打开看时间线"
