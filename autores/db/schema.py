@@ -329,6 +329,67 @@ TEST_RUNS_COLUMN_NAMES = [c for c, _ in TEST_RUNS_COLUMNS]
 
 _COLUMN_DEFS = ",\n    ".join(f"{name} {sqltype}" for name, sqltype in TEST_RUNS_COLUMNS)
 
+
+# ── profile（nsys / torch profile，D29）──
+#
+# 和 bench 同一套 NAS 目录规则、同一个 ingest_log 台账，但单独一张表：
+# 一次 profile 只有一个负载点，没有 metrics 数组；存的是诊断摘要 + findings。
+# 不注册进 BENCH_KINDS——QuerySpec / 对比报告 / 饱和度分析都只认 bench 表，profile 混进去会算错。
+# 只支持单机/分布式（采样脚本只拉起一个 server），故没有 prefill_/decode_ 列。
+PROFILE_KIND = "profile"
+PROFILE_TABLE = "profile_runs"
+PROFILERS: tuple[str, ...] = ("nsys", "torch")
+
+_PROFILE_SPECS = [
+    ("profiler", "TEXT NOT NULL"),
+    ("concurrency", "INTEGER"),
+    ("input_len", "INTEGER"),
+    ("output_len", "INTEGER"),
+    ("prompts", "INTEGER"),
+    ("profile_steps", "INTEGER"),
+    # 诊断摘要（取 report/diagnosis.json 主阶段：decode > steady > full）
+    ("main_phase", "TEXT"),
+    ("busy_pct", "REAL"),
+    ("exposed_comm_pct", "REAL"),
+    ("idle_ms_per_gpu", "REAL"),
+    ("decode_step_ms", "REAL"),
+    ("problem_count", "INTEGER"),
+    ("rules_version", "TEXT"),
+    ("findings", "TEXT NOT NULL DEFAULT '[]'"),
+    ("phases", "TEXT NOT NULL DEFAULT '{}'"),
+    ("profile", "TEXT NOT NULL DEFAULT '{}'"),   # metadata.profile 原文（采集选项等）
+]
+PROFILE_FIELDS = [name for name, _ in _PROFILE_SPECS]
+_PROFILE_JSON_FIELDS = ("findings", "phases", "profile")
+
+# list_profiles 可筛选的维度（等值 / IN）
+PROFILE_DIMENSIONS = (META_DIMENSIONS + PARAM_DIMENSIONS
+                      + ["bench_framework", "profiler", "concurrency", "input_len", "output_len"])
+
+_PROFILE_BASE_COLUMNS = {"run_id", "run_timestamp", "model", "model_version", "model_params_b",
+                         "model_weight_gb", "model_dtype", "framework", "framework_version",
+                         "gpu_type", "launch_cmd", "deployment_mode", "gpu_count", "instances",
+                         "kv_shared_backend", "extra"}
+
+
+def _profile_runs_columns() -> list[tuple[str, str]]:
+    cols = [(c, t) for c, t in TEST_RUNS_COLUMNS
+            if c in _PROFILE_BASE_COLUMNS or c in BENCH_DIMENSIONS or c in PARAM_DIMENSIONS]
+    cols.extend(_PROFILE_SPECS)
+    cols.append(("created_at", "TEXT NOT NULL"))
+    return cols
+
+
+PROFILE_RUNS_COLUMNS = _profile_runs_columns()
+_PROFILE_COLUMN_DEFS = ",\n    ".join(f"{name} {sqltype}" for name, sqltype in PROFILE_RUNS_COLUMNS)
+
+
+def run_table(kind: str | None) -> str:
+    """bench kind → 表名，另认 profile（不在 BENCH_KINDS 里）。"""
+    if (kind or "").strip().lower() == PROFILE_KIND:
+        return PROFILE_TABLE
+    return table_for(kind)
+
 # 建表与建索引分开：老库已存在时 CREATE TABLE 会跳过，须先 migrate 补列再建索引。
 DDL_TABLES = f"""
 CREATE TABLE IF NOT EXISTS test_runs (
@@ -336,6 +397,9 @@ CREATE TABLE IF NOT EXISTS test_runs (
 );
 CREATE TABLE IF NOT EXISTS vlm_test_runs (
     {_COLUMN_DEFS}
+);
+CREATE TABLE IF NOT EXISTS {PROFILE_TABLE} (
+    {_PROFILE_COLUMN_DEFS}
 );
 CREATE TABLE IF NOT EXISTS ingest_log (
     source_dir  TEXT PRIMARY KEY,
@@ -357,6 +421,8 @@ CREATE INDEX IF NOT EXISTS idx_vlm_test_runs_parallel
     ON vlm_test_runs (tp, pp, dp, dcp, ep_enabled);
 CREATE INDEX IF NOT EXISTS idx_vlm_test_runs_deployment
     ON vlm_test_runs (deployment_mode);
+CREATE INDEX IF NOT EXISTS idx_profile_runs_dims
+    ON profile_runs (model, framework, framework_version, gpu_type, profiler);
 """
 
 DDL = DDL_TABLES + DDL_INDEXES
@@ -372,11 +438,12 @@ def migrate(conn) -> None:
     在老库里会作为死列留着：SQLite 删列要重建表，而这些列既不读也不写，
     留着比冒重建风险划算。新建的库里没有它们。
     """
-    for table in ("test_runs", "vlm_test_runs"):
+    for table, columns in (("test_runs", TEST_RUNS_COLUMNS), ("vlm_test_runs", TEST_RUNS_COLUMNS),
+                           (PROFILE_TABLE, PROFILE_RUNS_COLUMNS)):
         existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         if not existing:
             continue  # 表还不存在，DDL 会负责创建
-        for name, sqltype in TEST_RUNS_COLUMNS:
+        for name, sqltype in columns:
             if name in existing:
                 continue
             # 迁移时不能带 PRIMARY KEY / 无默认的 NOT NULL；这些列都是后加的可空/带默认列
@@ -526,6 +593,63 @@ def row_to_doc(row, kind: str | None = None) -> dict:
                 **(raw_pd.get("router") or {}),
             },
         }
+    return doc
+
+
+def profile_doc_to_row(doc: dict) -> dict:
+    """parse_profile_dir 产出的文档 → profile_runs 行。"""
+    params = doc.get("params") or {}
+    row = {
+        "run_id": doc["_id"],
+        "run_timestamp": _iso(doc["run_timestamp"]),
+        "model": doc["model"],
+        "model_version": doc.get("model_version") or "",
+        "model_params_b": doc.get("model_params_b"),
+        "model_weight_gb": doc.get("model_weight_gb"),
+        "model_dtype": doc.get("model_dtype"),
+        "framework": doc["framework"],
+        "framework_version": doc["framework_version"],
+        "gpu_type": doc["gpu_type"],
+        "launch_cmd": doc["launch_cmd"],
+        "deployment_mode": doc.get("deployment_mode") or "colocated",
+        "bench_framework": doc.get("bench_framework"),
+        "bench_flush_cache": _store_val("bench_flush_cache", doc.get("bench_flush_cache")),
+        "gpu_count": doc.get("gpu_count"),
+        "instances": doc.get("instances") or 1,
+        "kv_shared_backend": doc.get("kv_shared_backend"),
+        "extra": json.dumps(doc.get("extra") or {}, ensure_ascii=False),
+        "created_at": _iso(doc["created_at"]),
+    }
+    for dim in PARAM_DIMENSIONS:
+        row[dim] = _store_val(dim, params.get(dim))
+    for name in PROFILE_FIELDS:
+        val = doc.get(name)
+        if name in _PROFILE_JSON_FIELDS:
+            val = json.dumps(val if val is not None else ([] if name == "findings" else {}),
+                             ensure_ascii=False)
+        row[name] = val
+    return row
+
+
+def profile_row_to_doc(row, full: bool = True) -> dict:
+    """profile_runs 行 → 文档。full=False 时不解析 findings / phases（列表页用）。"""
+    keys = row.keys()
+    doc = {"run_id": row["run_id"], "benchmark_kind": PROFILE_KIND}
+    for name in keys:
+        if name == "run_id":
+            continue
+        val = row[name]
+        if name in _PROFILE_JSON_FIELDS or name == "extra":
+            if not full and name in ("findings", "phases"):
+                continue
+            try:
+                val = json.loads(val) if val else ({} if name != "findings" else [])
+            except (TypeError, ValueError):
+                val = {} if name != "findings" else []
+        elif name in PARAM_DIMENSIONS or name in BENCH_DIMENSIONS:
+            val = _load_val(name, val)
+        doc[name] = val
+    doc["params"] = {dim: doc.pop(dim) for dim in PARAM_DIMENSIONS if dim in doc}
     return doc
 
 

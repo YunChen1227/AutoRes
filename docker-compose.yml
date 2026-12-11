@@ -18,7 +18,8 @@ services:
       - "8080:8080"
     volumes:
       - ./config.yaml:/app/config.yaml:ro
-      - data:/data                     # SQLite 数据库文件 + /data/reports 报告目录
+      - /mnt/nas/benchmark_root:/mnt/nas/benchmark_root:ro   # 只读：profile 的 report/ 与 profile.sqlite（D29）
+      - data:/data                     # SQLite 数据库文件 + /data/reports 报告目录 + profile 分析 / HTML 缓存
     restart: unless-stopped
 
 volumes:

@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Profile - 性能测试报告助手</title>
+<style>
+  :root {
+    --bg: #f5f6f8; --panel: #ffffff; --border: #e3e5e9;
+    --text: #1f2328; --muted: #6b7280; --accent: #1f4e78;
+    --err: #b42318; --err-bg: #fdecea; --ok: #0a7c42; --ok-bg: #e9f7ef;
+    --warn: #9a6700; --warn-bg: #fff8c5;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--text); min-height: 100vh;
+    display: flex; flex-direction: column;
+  }
+  header {
+    padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+    font-weight: 600; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  header .dot { width: 9px; height: 9px; border-radius: 50%; background: #2ea043; }
+  header .spacer { flex: 1; }
+  header a {
+    font-weight: 500; font-size: 14px; color: var(--accent); text-decoration: none;
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 14px;
+  }
+  header a:hover { background: var(--bg); }
+  main { flex: 1; max-width: 1280px; width: 100%; margin: 0 auto; padding: 24px 20px 40px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 20px; margin-bottom: 16px;
+  }
+  .card h3 { margin: 0 0 4px; font-size: 15px; color: var(--accent); }
+  .card .desc { color: var(--muted); font-size: 13px; margin-bottom: 16px; line-height: 1.6; }
+  .filters { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 16px; }
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  label { font-size: 13px; font-weight: 500; color: var(--muted); }
+  input[type="text"], select {
+    border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px;
+    font: inherit; background: #fff; min-width: 140px;
+  }
+  button { border: none; border-radius: 8px; padding: 9px 16px; font: inherit; cursor: pointer; }
+  button.primary { background: var(--accent); color: #fff; }
+  .msg { padding: 10px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 12px; display: none; }
+  .msg.err { display: block; background: var(--err-bg); color: var(--err); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
+  td.n { text-align: right; font-variant-numeric: tabular-nums; }
+  tr:hover td { background: #fafbfc; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; }
+  .badge.ok { background: var(--ok-bg); color: var(--ok); }
+  .badge.warn { background: var(--warn-bg); color: var(--warn); }
+  .badge.muted { background: #eef0f3; color: var(--muted); }
+  a.view { color: var(--accent); }
+  .empty { color: var(--muted); padding: 24px 0; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <span class="dot"></span>Profile 记录
+  <span class="spacer"></span>
+  <a href="/">← 返回对话</a>
+  <a href="/runs">记录管理</a>
+</header>
+<main>
+  <div class="card">
+    <h3>nsys / torch profile</h3>
+    <div class="desc">
+      GPU 机上 <code>tools/nsys_profile_bench.sh</code> / <code>torch_profile_bench.sh</code> 以 <code>RUN_TO_NAS=1</code>
+      运行后落盘 NAS，由 scanner 自动入库（不支持页面上传）。点「查看」打开 HTML 报告（含诊断结论和甘特图）；
+      在对话里可以让助手解读诊断或用 SQL 深入分析。
+    </div>
+    <div class="filters">
+      <div class="field"><label>模型</label><input type="text" id="f-model" placeholder="精确匹配"></div>
+      <div class="field"><label>框架</label>
+        <select id="f-framework"><option value="">全部</option><option>vllm</option><option>sglang</option></select></div>
+      <div class="field"><label>显卡</label><input type="text" id="f-gpu" placeholder="如 H20-96G"></div>
+      <div class="field"><label>profiler</label>
+        <select id="f-profiler"><option value="">全部</option><option>nsys</option><option>torch</option></select></div>
+      <div class="field"><label><input type="checkbox" id="f-latest"> 同维度只看最新</label></div>
+      <button class="primary" id="btn-q">查询</button>
+    </div>
+    <div class="msg" id="msg"></div>
+    <table>
+      <thead><tr>
+        <th>run_id</th><th>profiler</th><th>模型</th><th>框架</th><th>显卡</th><th>TP</th>
+        <th>并发 / 输入 / 输出</th><th>主阶段</th><th>忙碌率</th><th>decode step ms</th><th>问题数</th><th></th>
+      </tr></thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const PHASE = { full: "全段", steady: "稳态", decode: "纯 decode" };
+
+  function td(text, cls) {
+    const c = document.createElement("td");
+    if (cls) c.className = cls;
+    c.textContent = text == null ? "-" : String(text);
+    return c;
+  }
+
+  async function load() {
+    const p = new URLSearchParams({ limit: "500", latest_only: $("f-latest").checked ? "true" : "false" });
+    const pairs = [["model", "f-model"], ["framework", "f-framework"], ["gpu_type", "f-gpu"], ["profiler", "f-profiler"]];
+    for (const [k, id] of pairs) {
+      const v = $(id).value.trim();
+      if (v) p.set(k, v);
+    }
+    const msg = $("msg");
+    msg.className = "msg";
+    const tbody = $("tbody");
+    tbody.innerHTML = "";
+    let data;
+    try {
+      const r = await fetch("/api/profiles?" + p.toString());
+      data = await r.json();
+      if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+    } catch (e) {
+      msg.className = "msg err";
+      msg.textContent = "查询失败：" + e.message;
+      return;
+    }
+    if (!data.profiles.length) {
+      const tr = document.createElement("tr");
+      const c = td("没有 profile 记录");
+      c.colSpan = 12;
+      c.className = "empty";
+      tr.appendChild(c);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const x of data.profiles) {
+      const tr = document.createElement("tr");
+      tr.append(
+        td(x.run_id), td(x.profiler), td([x.model, x.model_version].filter(Boolean).join(" ")),
+        td(x.framework + " " + (x.framework_version || "")), td(x.gpu_type + " ×" + x.gpu_count), td(x.tp),
+        td(x.concurrency + " / " + x.input_len + " / " + x.output_len),
+        td(PHASE[x.main_phase] || x.main_phase),
+        td(x.busy_pct == null ? null : x.busy_pct + "%", "n"), td(x.decode_step_ms, "n"),
+      );
+      const pc = document.createElement("td");
+      const b = document.createElement("span");
+      b.className = "badge " + (x.problem_count ? "warn" : "ok");
+      b.textContent = x.problem_count == null ? "-" : String(x.problem_count);
+      if (x.rules_version) b.title = "入库时规则版本 " + x.rules_version + "；查看时按当前规则重算";
+      pc.appendChild(b);
+      const op = document.createElement("td");
+      const a = document.createElement("a");
+      a.className = "view";
+      a.href = "/profiles/" + encodeURIComponent(x.run_id) + "/view";
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.textContent = "查看";
+      op.appendChild(a);
+      tr.append(pc, op);
+      tbody.appendChild(tr);
+    }
+  }
+
+  $("btn-q").addEventListener("click", load);
+  load();
+</script>
+</body>
+</html>

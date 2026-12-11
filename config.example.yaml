@@ -62,3 +62,11 @@ session:
 report:
   output_dir: "var/data/reports"      # 同上，裸机默认项目内目录；容器部署可改 /data/reports
   ttl_minutes: 120
+
+# nsys / torch profile（D29）：profile 原件在 NAS（scanner.benchmark_root），API 只读；
+# 这里是按当前规则版本重跑诊断、生成 HTML 的缓存目录（规则升级后自动换新目录，不覆盖旧结果）
+profile:
+  cache_dir: "var/data/profile_cache"   # 容器部署可改 /data/profile_cache
+  html_dir: "var/data/profile_html"     # 容器部署可改 /data/profile_html
+  sql_row_limit: 200                    # profile_sql 单次最多返回行数
+  sql_timeout_seconds: 10               # profile_sql 单次最长执行时间

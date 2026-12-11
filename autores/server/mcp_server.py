@@ -11,6 +11,8 @@ MCP server（挂载在主应用 /mcp 路径下）。
   - count_matching_runs    : 提交前预检一组条件命中多少条记录
   - analyze_saturation     : 性能饱和点 / hardware wall 分析（JSON + Markdown）
   - generate_comparison_report : 生成 Excel 对比报告，返回下载链接
+  - list_profiles / profile_dimensions / show_profile / analyze_profile / get_profile_rules / profile_sql
+                           : nsys / torch profile 查找、HTML 链接、规则诊断、只读 SQL（D29）
   - health                 : 健康检查（DB 连通性）
 
 设计上刻意与 Agent function-calling 工具（agent/tools.py）保持同一套语义与
@@ -52,7 +54,15 @@ _INSTRUCTIONS = (
     "- 只读：gpu_type_list / gpu_type_get；\n"
     "- 写入：gpu_type_create / gpu_type_update / gpu_type_delete，"
     "必须先以 confirm=false 拿到 preview，确认后再用 confirm=true 落盘；\n"
-    "- 有库内引用的型号不能删；型号名不可改。"
+    "- 有库内引用的型号不能删；型号名不可改。\n"
+    "\n"
+    "nsys / torch profile（与压测记录分表，GPU 机 RUN_TO_NAS=1 落盘后由 scanner 入库，不支持上传）：\n"
+    "1) list_profiles 找 run_id（口语对齐用 values_of）；\n"
+    "2) 用户要看报告 → show_profile，把返回的 url 给用户点击打开；\n"
+    "3) 用户要判断合不合理 / 瓶颈在哪 → analyze_profile，按 findings 的规则 id、证据和建议回答，"
+    "先讲「问题」再讲「信息」，引用具体数字；\n"
+    "4) 规则覆盖不到的（MoE 专家不均、attention 是否合理、重复 kernel 序列、跨 run 对比、是否该上 ncu）"
+    "→ get_profile_rules 后用 profile_sql 查证，结论要附 SQL 结果里的数字。"
 )
 
 
@@ -113,8 +123,8 @@ def build_mcp_transport_security(cfg: Config) -> TransportSecuritySettings | Non
     return None
 
 
-def build_mcp_server(db, cfg: Config, reports) -> MCPServer:
-    """装配 MCPServer 实例，工具以闭包捕获 db / 配置 / 报告注册表。"""
+def build_mcp_server(db, cfg: Config, reports, profiles=None) -> MCPServer:
+    """装配 MCPServer 实例，工具以闭包捕获 db / 配置 / 报告注册表 / profile 服务。"""
     mcp = MCPServer(name="autores", instructions=_INSTRUCTIONS)
     base_url = _base_url(cfg)
 
@@ -296,6 +306,65 @@ def build_mcp_server(db, cfg: Config, reports) -> MCPServer:
                 "benchmark_kind": benchmark_kind,
             },
         }
+
+    # ── nsys / torch profile（D29；实现与 chat agent 共用 agent_tools.call_profile_tool）──
+
+    @mcp.tool()
+    def list_profiles(
+        filters: dict[str, Any] | None = None,
+        values_of: str | None = None,
+        limit: int = 20,
+        latest_only: bool = True,
+    ) -> dict:
+        """列出库内 nsys / torch profile 记录（与压测记录分表，不分 text/vlm）。
+
+        filters: 维度等值条件（值可为数组），维度见 profile_dimensions；
+            含 model / framework / framework_version / gpu_type / tp / ep_enabled / quantization /
+            profiler / concurrency / input_len / output_len 等。
+        values_of: 只返回该维度在库内的真实取值及计数（口语 → 真实值对齐）。
+        latest_only: 默认 true，同维度只留最新一次（不同框架版本各留一条）。"""
+        return agent_tools.call_profile_tool(profiles, "list_profiles", {
+            "filters": filters, "values_of": values_of, "limit": limit, "latest_only": latest_only})
+
+    @mcp.tool()
+    def profile_dimensions() -> dict:
+        """profile 可用于 filters / values_of 的维度名。"""
+        return {"dimensions": list(schema.PROFILE_DIMENSIONS)}
+
+    @mcp.tool()
+    def show_profile(run_id: str, refresh: bool = False) -> dict:
+        """生成（有缓存直接用）一份 profile 的单文件 HTML 报告，返回可点击的 url。
+
+        HTML 含元信息、诊断结论、分阶段指标、kernel 分类 / Top kernel、主阶段甘特图和 trace.json 下载。
+        把 url 原样交给用户点击打开。refresh=true 忽略缓存重新生成。"""
+        return agent_tools.call_profile_tool(
+            profiles, "show_profile", {"run_id": run_id, "refresh": refresh}, base_url=base_url)
+
+    @mcp.tool()
+    def analyze_profile(run_id: str, include_info: bool = True, refresh: bool = False) -> dict:
+        """按当前规则版本对一份 profile 做确定性诊断（docs/profile-analysis-rules.md，结果缓存）。
+
+        返回 findings：每条含 rule（规则 id）、level（问题 / 信息）、title、evidence、advice、data，
+        外加主阶段指标（忙碌率、暴露通信、空泡分布、kernel 分类）与 decode step 信息。
+        代码规则覆盖不到的问题先调 get_profile_rules，再用 profile_sql 查证。"""
+        return agent_tools.call_profile_tool(profiles, "analyze_profile", {
+            "run_id": run_id, "include_info": include_info, "refresh": refresh})
+
+    @mcp.tool()
+    def get_profile_rules() -> dict:
+        """profile 文本规则（T01-T05：MoE 不均、attention 合理性、重复 kernel 序列、跨 run 对比、ncu 指引）
+        以及 profile_sql 的视图 / 列说明和 SQL 模板。深入分析前调一次。"""
+        return agent_tools.call_profile_tool(profiles, "get_profile_rules", {})
+
+    @mcp.tool()
+    def profile_sql(run_id: str, sql: str, limit: int | None = None) -> dict:
+        """在一份 profile 的 SQLite 上只读执行一条 SELECT / WITH。
+
+        视图：kernels / apis / memcpy / nvtx / phases / steps（列见 get_profile_rules），
+        函数 category(name, full_name)；时间单位 ms，相对第一个 kernel。
+        写语句、多语句、PRAGMA、ATTACH 一律拒绝；超时与行数有上限（truncated=true 表示被截断）。"""
+        return agent_tools.call_profile_tool(
+            profiles, "profile_sql", {"run_id": run_id, "sql": sql, "limit": limit})
 
     @mcp.tool()
     def health() -> dict:

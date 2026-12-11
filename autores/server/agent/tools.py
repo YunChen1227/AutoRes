@@ -5,6 +5,8 @@ Agent 工具（design.md §7.2）：
   - count_matching_runs    : 提交前预检命中数量
   - analyze_saturation     : 性能饱和点 / hardware wall 分析（JSON + Markdown）
   - submit_query_spec      : 触发生成 Excel 对比报告（对比任务的出口）
+  - list_profiles / show_profile / analyze_profile / get_profile_rules / profile_sql
+                           : nsys / torch profile 的查找、HTML 链接、规则诊断、只读 SQL（D29）
 
 工具的 JSON Schema 供 LLM function-calling 使用；实现直接查 SQLite / 确定性分析。
 """
@@ -243,6 +245,145 @@ def _inject_benchmark_kind_into_defs() -> None:
 
 
 _inject_benchmark_kind_into_defs()
+
+
+# ── nsys / torch profile 工具（design.md D29）──
+# 在注入 benchmark_kind 之后追加：profile 只有一张表，不分 text / vlm。
+
+PROFILE_TOOL_DEFINITIONS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_profiles",
+            "description": (
+                "列出库内的 nsys / torch profile 记录（GPU 上采样 + 自动报告后由 scanner 入库，和压测记录是两张表）。"
+                "返回 run_id、模型、框架版本、显卡、并行度、负载点（concurrency/input_len/output_len）、"
+                "主阶段忙碌率、decode step 耗时、问题数。默认同维度只留最新一次。"
+                "传 values_of=<维度> 时只返回该维度在库内的真实取值和计数（口语对齐用）。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filters": {
+                        "type": "object",
+                        "description": ("可选：维度等值条件，值可为数组。可用维度："
+                                        + ", ".join(schema.PROFILE_DIMENSIONS)),
+                    },
+                    "values_of": {
+                        "type": "string",
+                        "enum": list(schema.PROFILE_DIMENSIONS),
+                        "description": "可选：只列这个维度的取值",
+                    },
+                    "limit": {"type": "integer", "description": "最多返回几条，默认 20"},
+                    "latest_only": {"type": "boolean", "description": "默认 true：同维度只留最新一次"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "show_profile",
+            "description": (
+                "展示一份 profile：生成（有缓存直接用）单文件 HTML 报告，返回可点击的链接。"
+                "HTML 含元信息、诊断结论、分阶段指标、kernel 分类 / Top kernel 和主阶段甘特图。"
+                "把链接给用户点击打开即可，不要描述成已经替用户打开。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "profile 的 run_id（list_profiles 返回）"},
+                    "refresh": {"type": "boolean", "description": "可选：忽略缓存重新生成，默认 false"},
+                },
+                "required": ["run_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "analyze_profile",
+            "description": (
+                "按当前规则版本对一份 profile 做确定性诊断（结果缓存，规则升级自动重算）。"
+                "规则覆盖：GPU 空闲拆分（host 等待 / kernel 等待）、长时间饥饿、同步点、pageable / 重复 / 小拷贝、"
+                "短 kernel 与 launch 延迟、CUDA graph、暴露通信、卡间负载不均、量化交叉检查、采集开销。"
+                "返回 findings（level=问题 / 信息，含规则 id、证据、建议）和主阶段指标。"
+                "代码规则覆盖不到的分析（MoE 不均、attention 合理性、重复 kernel 序列、跨 run 对比、是否该上 ncu）"
+                "先调 get_profile_rules 再用 profile_sql 查。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string"},
+                    "include_info": {"type": "boolean", "description": "可选：是否包含「信息」级结论，默认 true"},
+                    "refresh": {"type": "boolean", "description": "可选：忽略缓存重算，默认 false"},
+                },
+                "required": ["run_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_profile_rules",
+            "description": (
+                "取 profile 文本规则（T01-T05）和 profile_sql 可用的视图 / 列 / SQL 模板。"
+                "需要做 analyze_profile 之外的深入分析前调一次。"
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "profile_sql",
+            "description": (
+                "在一份 profile 的 SQLite 上只读执行一条 SELECT / WITH 查询。预置视图："
+                "kernels(gpu, stream, start_ms, end_ms, dur_us, name, full_name, category, corr, pid)、"
+                "apis(start_ms, end_ms, dur_us, name, pid, tid, corr)、"
+                "memcpy(gpu, stream, kind, bytes, start_ms, dur_us, src_kind, dst_kind)、"
+                "nvtx(start_ms, end_ms, dur_us, text, pid, tid)、phases(name, start_ms, end_ms)、"
+                "steps(idx, start_ms, end_ms, phase, ctx_reqs, ctx_tokens, gen_reqs)。"
+                "时间相对第一个 kernel（ms）。先聚合再取明细，结果行数有上限。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string"},
+                    "sql": {"type": "string", "description": "单条 SELECT / WITH"},
+                    "limit": {"type": "integer", "description": "可选：最多返回行数（不超过服务端上限）"},
+                },
+                "required": ["run_id", "sql"],
+            },
+        },
+    },
+]
+PROFILE_TOOL_NAMES = {t["function"]["name"] for t in PROFILE_TOOL_DEFINITIONS}
+TOOL_DEFINITIONS.extend(PROFILE_TOOL_DEFINITIONS)
+
+
+def call_profile_tool(svc, name: str, args: dict, base_url: str = "") -> dict:
+    """MCP 和 chat agent 共用的 profile 工具入口。"""
+    from autores.server.profile import service as profile_service
+
+    if svc is None:
+        return {"ok": False, "error": "profile 服务未启用"}
+    if name == "list_profiles":
+        return svc.list_profiles(args.get("filters"), limit=int(args.get("limit") or 20),
+                                 latest_only=args.get("latest_only", True) is not False,
+                                 values_of=args.get("values_of"))
+    if name == "show_profile":
+        return svc.show_profile(str(args.get("run_id") or ""), base_url=base_url,
+                                refresh=bool(args.get("refresh")))
+    if name == "analyze_profile":
+        return svc.analyze_profile(str(args.get("run_id") or ""), refresh=bool(args.get("refresh")),
+                                   include_info=args.get("include_info", True) is not False)
+    if name == "get_profile_rules":
+        return {"ok": True, "rules_version": profile_service.rules_version(),
+                "text": profile_service.rules_text()}
+    if name == "profile_sql":
+        return svc.profile_sql(str(args.get("run_id") or ""), args.get("sql") or "", args.get("limit"))
+    return {"ok": False, "error": f"未知 profile 工具: {name}"}
 
 
 def summarize_reports(db, filters: dict | None = None,

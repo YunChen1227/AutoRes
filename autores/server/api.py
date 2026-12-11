@@ -15,6 +15,7 @@ from autores.server.agent.loop import Agent
 from autores.server.gpu_types import GpuTypeError
 from autores.server.ingest import launch_params, upload as upload_mod
 from autores.server.ingest.upload import UploadError
+from autores.server.profile.service import ProfileError
 from autores.server.runs import RunDeleteError
 
 log = get_logger("api")
@@ -27,6 +28,7 @@ _UPLOAD_PAGE = os.path.join(_FRONTEND_DIR, "upload.html")
 _UPLOAD_VLM_PAGE = os.path.join(_FRONTEND_DIR, "upload_vlm.html")
 _GPUS_PAGE = os.path.join(_FRONTEND_DIR, "gpus.html")
 _RUNS_PAGE = os.path.join(_FRONTEND_DIR, "runs.html")
+_PROFILES_PAGE = os.path.join(_FRONTEND_DIR, "profiles.html")
 
 # 上传页 HTML 常改；禁止浏览器/CDN 缓存旧版（/upload 比 /upload/vlm 更早访问，容易 stale）。
 _HTML_NO_CACHE = {"Cache-Control": "no-cache, no-store, must-revalidate"}
@@ -437,6 +439,51 @@ async def upload_run(
         "kind": summary.get("benchmark_kind"),
         "model_config_used": summary.get("model_config_used")}})
     return JSONResponse(summary)
+
+
+@router.get("/profiles")
+def profiles_page():
+    """nsys / torch profile 只读列表页（profile 由 GPU 机 RUN_TO_NAS=1 落盘，scanner 入库，不支持上传）。"""
+    return _html_page(_PROFILES_PAGE)
+
+
+@router.get("/api/profiles")
+def profiles_list(request: Request, limit: int = 200, latest_only: bool = False,
+                  model: str = "", framework: str = "", gpu_type: str = "", profiler: str = ""):
+    filters = {k: v for k, v in (("model", model), ("framework", framework),
+                                 ("gpu_type", gpu_type), ("profiler", profiler)) if v}
+    result = request.app.state.profiles.list_profiles(filters, limit=limit, latest_only=latest_only)
+    return JSONResponse(result, status_code=200 if result["ok"] else 400)
+
+
+@router.get("/profiles/{run_id}/view")
+def profile_view(run_id: str, request: Request, refresh: bool = False):
+    """profile HTML（按当前规则版本生成并缓存，有缓存直接返回）。"""
+    svc = request.app.state.profiles
+    try:
+        path, _ = svc.ensure_html(run_id, refresh=refresh)
+    except ProfileError as e:
+        return JSONResponse({"error": str(e)}, status_code=404)
+    except Exception as e:  # noqa: BLE001
+        log.error("生成 profile HTML 失败", extra={"fields": {"run_id": run_id, "error": str(e)}})
+        return JSONResponse({"error": "服务器内部错误，请稍后重试。"}, status_code=500)
+    return FileResponse(path, media_type="text/html", headers=_HTML_NO_CACHE)
+
+
+@router.get("/profiles/{run_id}/trace/{phase}")
+def profile_trace(run_id: str, phase: str, request: Request):
+    """下载某阶段的 trace.json（拖进 ui.perfetto.dev 查看）。"""
+    if phase not in ("full", "steady", "decode"):
+        return JSONResponse({"error": "phase 只能是 full / steady / decode"}, status_code=400)
+    svc = request.app.state.profiles
+    try:
+        svc.get(run_id)
+        path = os.path.join(svc.run_dir(run_id), "report", phase, "trace.json")
+    except ProfileError as e:
+        return JSONResponse({"error": str(e)}, status_code=404)
+    if not os.path.isfile(path):
+        return JSONResponse({"error": f"该 profile 没有 {phase} 阶段的 trace.json"}, status_code=404)
+    return FileResponse(path, media_type="application/json", filename=f"{run_id}_{phase}_trace.json")
 
 
 @router.get("/api/download/{token}")

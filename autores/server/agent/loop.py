@@ -10,6 +10,7 @@ Agent 工具循环（design.md §7.2、§7.1 混合架构阶段一）。
   {"type": "thinking_done"}           # 本轮推理结束，正文即将/正在输出
   {"type": "message", "text": ...}
   {"type": "report",  "download_url"?, "filename", "summary"}
+  {"type": "profile_link", "url", "title", "cached"}   # show_profile；不结束本轮
   {"type": "error",   "text": ...}
 """
 from __future__ import annotations
@@ -29,12 +30,13 @@ log = get_logger("agent")
 
 class Agent:
     def __init__(self, llm_cfg: LLMConfig, db, report_output_dir: str,
-                 report_registry, spec_retry_limit: int = 2):
+                 report_registry, spec_retry_limit: int = 2, profiles=None):
         self.cfg = llm_cfg
         self.db = db
         self.report_output_dir = report_output_dir
         self.report_registry = report_registry
         self.spec_retry_limit = spec_retry_limit
+        self.profiles = profiles
         self.client = create_chat_client(llm_cfg)
 
     def system_message(self) -> dict:
@@ -181,6 +183,14 @@ class Agent:
             }
             return {"ok": True, "summary": summary}, report_event
 
+        if name in agent_tools.PROFILE_TOOL_NAMES:
+            # 前端与 API 同源，链接用相对路径
+            result = agent_tools.call_profile_tool(self.profiles, name, args)
+            if name == "show_profile" and result.get("ok"):
+                return result, {"type": "profile_link", "url": result["url"],
+                                "title": result["title"], "cached": result["cached"]}
+            return result, None
+
         return {"error": f"未知工具: {name}"}, None
 
     def run_turn(self, history: list[dict]) -> Iterator[dict]:
@@ -249,7 +259,8 @@ class Agent:
 
                 if report_event is not None:
                     yield report_event
-                    return
+                    if report_event["type"] == "report":
+                        return
 
         yield {"type": "message", "text": "处理超过最大步数，请缩小范围或换种描述再试。"}
 
@@ -309,4 +320,14 @@ def _status_text(name: str, args: dict) -> str:
         return "正在分析性能饱和点…"
     if name == "submit_query_spec":
         return "正在生成对比报告…"
+    if name == "list_profiles":
+        return "正在查询 profile 记录…"
+    if name == "show_profile":
+        return f"正在生成 profile 报告页 {args.get('run_id', '')}…"
+    if name == "analyze_profile":
+        return f"正在按规则诊断 profile {args.get('run_id', '')}…"
+    if name == "get_profile_rules":
+        return "正在读取 profile 分析规则…"
+    if name == "profile_sql":
+        return "正在查询 profile 明细…"
     return f"正在执行 {name}…"

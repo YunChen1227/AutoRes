@@ -99,6 +99,7 @@
   <header>
     <span class="dot"></span>性能测试报告助手
     <span class="spacer"></span>
+    <a href="/profiles">Profile</a>
     <a href="/runs">记录管理</a>
     <a href="/gpus">显卡管理</a>
     <a href="/upload">上传测试结果 →</a>
@@ -150,6 +151,24 @@
       '<div class="meta">共 ' + (s.num_runs || 0) + ' 次测试，' +
       (s.num_metric_rows || 0) + ' 行指标；对比列：' + (cols || '—') + notes + '</div>' +
       '<a href="' + ev.download_url + '" download>下载 Excel</a>';
+    chat.appendChild(box);
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  function addProfileLink(ev) {
+    const box = document.createElement("div");
+    box.className = "report";
+    const h = document.createElement("h4");
+    h.textContent = "Profile 报告";
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = (ev.title || "") + (ev.cached ? " · 缓存" : " · 新生成");
+    const a = document.createElement("a");
+    a.href = ev.url;
+    a.target = "_blank";
+    a.rel = "noopener";
+    a.textContent = "打开 HTML 报告";
+    box.append(h, meta, a);
     chat.appendChild(box);
     chat.scrollTop = chat.scrollHeight;
   }
@@ -278,6 +297,11 @@
       case "report":
         clearStatus();
         addReport(ev);
+        botMsg = null;
+        break;
+      case "profile_link":
+        clearStatus();
+        addProfileLink(ev);
         botMsg = null;
         break;
       case "error":

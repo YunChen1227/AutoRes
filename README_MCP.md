@@ -57,6 +57,12 @@ pip install -r requirements.txt
 | `gpu_type_create` | **新增**型号（固定指令；需 `confirm=true` 才落盘） | `name`，`memory_gib`，`vendor`（必填，可自定义 slug），`cards_per_machine?`，`released?`，`note?`，`confirm?` |
 | `gpu_type_update` | **修改**型号（不可改名；需 `confirm=true`） | `name`，可改字段…，`confirm?` |
 | `gpu_type_delete` | **删除**型号（有引用则拒绝；需 `confirm=true`） | `name`，`confirm?` |
+| `list_profiles` | 列出 nsys / torch **profile** 记录（与压测记录分表；默认同维度只留最新）；`values_of` 时只列该维度真实取值 | `filters?`，`values_of?`，`limit?`，`latest_only?` |
+| `profile_dimensions` | profile 可用于 `filters` / `values_of` 的维度名 | 无 |
+| `show_profile` | 生成（有缓存直接用）profile 的单文件 HTML，返回**可点击的链接** | `run_id`，`refresh?` |
+| `analyze_profile` | 按当前规则版本做确定性诊断：返回 findings（规则 id / 问题·信息 / 证据 / 建议）+ 主阶段指标 | `run_id`，`include_info?`，`refresh?` |
+| `get_profile_rules` | 文本规则 T01–T05 + `profile_sql` 视图说明与 SQL 模板 | 无 |
+| `profile_sql` | 在该 profile 的 SQLite 上**只读**执行一条 SELECT / WITH | `run_id`，`sql`，`limit?` |
 | `health` | 健康检查（数据库连通性） | 无 |
 
 > **删除测试记录不在 MCP 范围**：错误上传的 CSV / 启动命令，只能在 Web 页面
@@ -76,6 +82,43 @@ pip install -r requirements.txt
 3. 按任务分支：
    - **饱和点 / 推荐并发 / 性能墙** → `analyze_saturation`（返回 `markdown` + `runs` + `caveats`，无需 Excel）；
    - **横向对比报告** → `generate_comparison_report`，把返回的 `download_url` 交给用户下载。
+
+profile（nsys / torch）走另一条线，和上面的压测记录互不影响：
+
+1. `list_profiles` 找 `run_id`（口语对齐用 `values_of`，例如 `values_of="model"`）；
+2. **看报告** → `show_profile`，把返回的 `url` 交给用户点击（服务端生成并缓存 HTML，不会在客户端开浏览器）；
+3. **判断合不合理** → `analyze_profile`，按 findings 回答，先「问题」后「信息」，每条引用证据里的数字；
+4. **规则覆盖不到的**（MoE 专家不均、attention 是否贴近带宽上限、重复 kernel 序列、跨 run 对比、是否该上 ncu）
+   → `get_profile_rules` 后用 `profile_sql` 查证。
+
+规则定义与阈值来源见 `docs/profile-analysis-rules.md`；profile 由 GPU 机上的采样脚本
+`RUN_TO_NAS=1` 落盘 NAS、scanner 入库，**不支持上传**（`.cursor/skills/nsys-profiling/SKILL.md`）。
+
+### `analyze_profile` 返回示例
+
+```json
+{
+  "ok": true,
+  "run": {"run_id": "20261211_101500", "profiler": "nsys", "model": "Qwen3-8B", "framework": "vllm", "...": "..."},
+  "rules_version": "2026.12.1",
+  "cached": true,
+  "main_phase": "decode",
+  "main_metrics": {"busy_pct": {"min": 61.2, "max": 63.0, "avg": 62.1}, "exposed_comm_pct_avg": 4.3, "...": "..."},
+  "decode_run": {"steps": 120, "period_ms": 21.4, "gen_reqs": 16},
+  "problem_count": 2,
+  "findings": [
+    {"rule": "B01", "level": "问题", "title": "GPU 空等，主要是 kernel 之间的小空泡（CPU 发射跟不上）", "evidence": ["..."], "advice": ["..."], "data": {}},
+    {"rule": "P02", "level": "信息", "title": "数字是在 nsys 采集下测的", "evidence": ["..."], "advice": ["..."]}
+  ],
+  "rule_errors": []
+}
+```
+
+- 诊断结果缓存在 `profile.cache_dir/{run_id}/{rules_version}/`，`tools/profile_rules.py` 的 `RULES_VERSION`
+  一升级就自动重算；HTML 缓存同理（文件名带规则版本）。
+- `show_profile` 返回 `{ok, url, cached, rules_version, title, run}`，`url` 与下载链接同样用 `public_base_url` 拼绝对地址。
+- `profile_sql` 返回 `{ok, columns, rows, row_count, truncated, elapsed_ms}`；写语句 / 多语句 / PRAGMA / ATTACH
+  一律 `ok:false`，超时（`profile.sql_timeout_seconds`）和行数（`profile.sql_row_limit`）有上限。
 
 ### `analyze_saturation` 返回示例
 
@@ -242,6 +285,8 @@ server:
 | 下载链接打不开 | 链接指向 `127.0.0.1` 但客户端在别的机器 → 配置 `server.public_base_url`；或报告已过期（超过 `report.ttl_minutes`）重新生成 |
 | `ModuleNotFoundError: mcp` | 重新 `pip install -r requirements.txt` |
 | 报告生成返回 `ok:false, reason: 命中 0 条` | 先用 `list_dimension_values` + `count_matching_runs` 确认条件能命中记录 |
+| `list_profiles` 为空 | 采样脚本是否用了 `RUN_TO_NAS=1`（并且 `AUTO_REPORT=1`）；scanner 日志里该目录是否入库失败（缺 `profile.sqlite` / `report/diagnosis.json`） |
+| `show_profile` / `analyze_profile` 报 NAS 上找不到目录 | API 容器需只读挂载 `scanner.benchmark_root`（`docker-compose.yml` 已配） |
 
 ---
 
@@ -253,3 +298,7 @@ server:
 | `autores/server/main.py` | 构建 MCP app，`app.mount("/mcp", ...)`，并在 lifespan 内运行 MCP 会话管理器 |
 | `autores/config.py` | 新增 `ServerConfig.public_base_url` |
 | `requirements.txt` | 新增 `mcp>=1.9` |
+| `autores/server/profile/service.py` | profile 工具实现（诊断缓存 / HTML 缓存 / 只读 SQL），MCP 与 chat agent 共用 |
+| `autores/server/profile/html.py` | profile 单文件 HTML |
+| `autores/server/profile/rules_text.md` | 文本规则 T01–T05 与 SQL 模板（`get_profile_rules` 原样返回） |
+| `tools/profile_rules.py` | 代码规则（GPU 机出报告和服务端重算共用） |

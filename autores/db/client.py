@@ -184,6 +184,67 @@ class Database:
             })
         return out
 
+    # ── profile_runs（nsys / torch profile，D29）──
+
+    def insert_profile_run(self, doc: dict) -> None:
+        """插入一次 profile。run_id 冲突抛 DuplicateRunError。"""
+        row = schema.profile_doc_to_row(doc)
+        cols = list(row.keys())
+        sql = (f"INSERT INTO {schema.PROFILE_TABLE} ({', '.join(cols)}) "
+               f"VALUES ({', '.join('?' for _ in cols)})")
+        with self._lock:
+            self._conn.execute(sql, [row[c] for c in cols])
+            self._conn.commit()
+
+    def get_profile_run(self, run_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT * FROM {schema.PROFILE_TABLE} WHERE run_id = ?", [run_id]).fetchone()
+        return schema.profile_row_to_doc(row) if row is not None else None
+
+    def query_profile_runs(self, filters: dict | None = None, limit: int = 50,
+                           latest_only: bool = True, full: bool = False) -> list[dict]:
+        """
+        按维度等值 / IN 筛选 profile，按时间倒序。
+        latest_only（D20）：所有维度都相同的多次 profile 只留最新一次；
+        framework_version 本身是维度，不同版本各留一条。
+        """
+        clauses, params = [], []
+        for dim, val in (filters or {}).items():
+            if dim not in schema.PROFILE_DIMENSIONS:
+                raise ValueError(f"未知 profile 维度: {dim}；可用: {schema.PROFILE_DIMENSIONS}")
+            vals = val if isinstance(val, list) else [val]
+            vals = [schema._store_val(dim, v) for v in vals]
+            clauses.append(f"{dim} IN ({', '.join('?' for _ in vals)})")
+            params.extend(vals)
+        sql = f"SELECT * FROM {schema.PROFILE_TABLE}"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY run_timestamp DESC, run_id DESC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        out, seen = [], set()
+        cap = max(1, min(int(limit), 2000))
+        for r in rows:
+            if latest_only:
+                key = tuple(r[d] for d in schema.PROFILE_DIMENSIONS)
+                if key in seen:
+                    continue
+                seen.add(key)
+            out.append(schema.profile_row_to_doc(r, full=full))
+            if len(out) >= cap:
+                break
+        return out
+
+    def profile_dimension_values(self, dimension: str) -> list[dict]:
+        if dimension not in schema.PROFILE_DIMENSIONS:
+            raise ValueError(f"未知 profile 维度: {dimension}")
+        sql = (f"SELECT {dimension} AS value, COUNT(*) AS cnt FROM {schema.PROFILE_TABLE} "
+               f"GROUP BY {dimension} ORDER BY cnt DESC")
+        with self._lock:
+            rows = self._conn.execute(sql).fetchall()
+        return [{"value": schema._load_val(dimension, r["value"]), "count": r["cnt"]} for r in rows]
+
     # ── ingest_log ──
 
     def ingested_dirs(self) -> set[str]:
@@ -222,7 +283,7 @@ class Database:
         单事务内删除 runs 表行与 ingest_log 台账。
         返回 (deleted_run_rows, deleted_log_rows)。
         """
-        table = schema.table_for(kind)
+        table = schema.run_table(kind)
         with self._lock:
             cur_run = self._conn.execute(
                 f"DELETE FROM {table} WHERE run_id = ?", [run_id])

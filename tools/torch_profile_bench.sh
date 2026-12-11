@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# torch.profiler 采样脚本（H20 本机一键跑，探索用，不入库、不调 to_csv）
+# torch.profiler 采样脚本（H20 本机一键跑；RUN_TO_NAS=1 时落盘 NAS，由 Scanner 入库 profile_runs）
 #
 # ★ 一个脚本走完全流程，直接在 H20 机器上执行：
 #   1. 按配置拉起 sglang / vllm server（带 torch profiler 开关）
@@ -9,6 +9,8 @@
 #   4. 等 trace 落盘 → 汇总 kernel / cpu op 耗时 CSV
 #   5. 关掉 server
 #   6. tools/torch_report.py 自动分析（AUTO_REPORT=1）→ report/ + <NAME>_report.tgz
+#   7. RUN_TO_NAS=1：tools/profile_to_nas.py 把 report/ + SQLite + metadata.json 写进 NAS 时间戳目录
+#      （和 bench 报告同一个根目录、同一套命名；不落原始 trace），Scanner 自动入库
 #   只打「一个点」（单一并发 × 输入长度）：profile 文件很大，扫矩阵没意义。
 #   profiling 开销会显著拉低吞吐，bench 结果 JSON 只作参考，不要拿来对比性能。
 #
@@ -79,6 +81,15 @@ MERGE_PROFILES=0              # 1=rank0 额外合并所有 rank 的 trace
 TOP_N=25                      # 汇总时终端打印的 kernel 条数
 # 采完自动跑 tools/torch_report.py：分阶段报告 + 流水图 + 自动诊断，并打包成 <NAME>_report.tgz 方便拷回
 AUTO_REPORT=1
+
+# ── 落盘入库（需 AUTO_REPORT=1）：report/ + SQLite + metadata.json → NAS，不落原始 trace ──
+RUN_TO_NAS="${RUN_TO_NAS:-0}"
+NAS_DIR="/mnt/nas/benchmark_root"   # = Scanner 的 benchmark_root
+GPU_TYPE=""                   # tools/gpu_types.json 里的型号；留空按 nvidia-smi 显存判 H20-96G / H20-141G
+MODEL_VERSION=""
+FRAMEWORK_VERSION=""          # 留空读本机 pip 包版本
+MODEL_CONFIG="${MODEL_PATH}/config.json"   # 推导 dtype / 参数量 / context_length 等，和 bench 入库口径一致
+
 SERVER_READY_TIMEOUT=1800     # 等 server 起来的秒数（大模型加载 + 编译较慢）
 PROFILE_WAIT_SEC=300          # 等 trace 文件落盘的最长时间（多卡 gzip 导出较慢）
 
@@ -121,6 +132,15 @@ TRACE_DIR="${OUT_DIR}/traces"
 GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)"
 [[ -n "$GPU_NAME" ]] || { echo "[ERR] nvidia-smi 不可用，本脚本需在 H20 机器上执行" >&2; exit 1; }
 [[ "$GPU_NAME" == *H20* ]] || echo "[WARN] 当前 GPU 是 '$GPU_NAME'，不是 H20（脚本仍会继续）"
+if [[ -z "$GPU_TYPE" && "$GPU_NAME" == *H20* ]]; then
+    GPU_MEM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')"
+    (( ${GPU_MEM_MIB%.*} > 120000 )) && GPU_TYPE="H20-141G" || GPU_TYPE="H20-96G"
+fi
+if [[ "$RUN_TO_NAS" == "1" ]]; then
+    (( AUTO_REPORT )) || { echo "[ERR] RUN_TO_NAS=1 需要 AUTO_REPORT=1（入库读 report/diagnosis.json）" >&2; exit 1; }
+    [[ -n "$GPU_TYPE" ]] || { echo "[ERR] RUN_TO_NAS=1 需要设置 GPU_TYPE（tools/gpu_types.json 里的型号）" >&2; exit 1; }
+    [[ -d "$NAS_DIR" && -w "$NAS_DIR" ]] || { echo "[ERR] NAS_DIR=$NAS_DIR 不存在或不可写" >&2; exit 1; }
+fi
 if curl -s -o /dev/null --max-time 2 "${BASE_URL}/health"; then
     echo "[ERR] ${BASE_URL} 已有服务在跑；本脚本要自己拉起 server，请换 SERVER_PORT 或先停掉旧服务" >&2
     exit 1
@@ -432,8 +452,35 @@ if (( AUTO_REPORT )); then
     fi
 fi
 
+NAS_RUN_DIR=""
+if [[ "$RUN_TO_NAS" == "1" ]]; then
+    if [[ -f "${OUT_DIR}/report/diagnosis.json" ]]; then
+        echo -e "\n── 落盘 NAS（tools/profile_to_nas.py）──"
+        TO_NAS_ARGS=(--profiler torch --out-dir "$OUT_DIR" --nas-dir "$NAS_DIR"
+                     --framework "$SERVER_FRAMEWORK" --bench-framework "$BENCH_FRAMEWORK"
+                     --framework-version "$FRAMEWORK_VERSION" --gpu-type "$GPU_TYPE"
+                     --model "$MODEL" --model-version "$MODEL_VERSION"
+                     --concurrency "$CONCURRENCY" --input-len "$INPUT_LEN" --output-len "$OUTPUT_LEN"
+                     --prompts "$PROMPTS" --warmup-requests "$WARMUP_REQUESTS"
+                     --options "{\"record_shapes\": $RECORD_SHAPES, \"with_stack\": $WITH_STACK, \"profile_by_stage\": $PROFILE_BY_STAGE, \"activities\": \"${SGLANG_ACTIVITIES[*]}\"}")
+        [[ -n "$PROFILE_STEPS" ]] && TO_NAS_ARGS+=(--profile-steps "$PROFILE_STEPS")
+        [[ -f "$MODEL_CONFIG" ]] && TO_NAS_ARGS+=(--model-config "$MODEL_CONFIG")
+        TO_NAS_LOG="${OUT_DIR}/to_nas.log"
+        if python3 "${SCRIPT_DIR}/profile_to_nas.py" "${TO_NAS_ARGS[@]}" -- "${SERVER_CMD[@]}" | tee "$TO_NAS_LOG"; then
+            NAS_RUN_DIR="$(sed -n 's/^\[OK\] profile 落盘完成：\(.*\)（.*$/\1/p' "$TO_NAS_LOG")"
+        else
+            echo "[WARN] 落盘失败；修好后可手动重跑：python3 ${SCRIPT_DIR}/profile_to_nas.py ${TO_NAS_ARGS[*]} -- ${SERVER_CMD[*]}"
+        fi
+    else
+        echo "[WARN] 没有 report/diagnosis.json，跳过落盘 NAS"
+    fi
+fi
+
 echo -e "\n[done] 结果目录：$OUT_DIR"
 if [[ -f "$BUNDLE" ]]; then
     echo "       诊断：${OUT_DIR}/report/diagnosis.md"
     echo "       拷回本地看（含诊断 / 分阶段 summary / 流水图 SVG / Perfetto trace）：${BUNDLE}"
+fi
+if [[ -n "$NAS_RUN_DIR" ]]; then
+    echo "       已落盘：${NAS_RUN_DIR}（Scanner 下一轮入库，run_id=$(basename "$NAS_RUN_DIR")）"
 fi

@@ -78,9 +78,14 @@ MEMCPY_KIND = {0: "Unknown", 1: "HtoD", 2: "DtoH", 3: "HtoA", 4: "AtoH", 5: "Ato
 GAP_BUCKETS = [(10_000, "<10us"), (100_000, "10-100us"), (1_000_000, "0.1-1ms"), (math.inf, ">1ms")]
 
 # 报告标题 / 采集开销提示；torch_report.py 复用本模块时会改成 torch profiler 的口径
+NSYS_CAVEAT = (["--cuda-graph-trace=node 会把 graph 拆成单个 kernel 记录，kernel 和 API 耗时都偏大"],
+               ["看占比、相对变化和时间线形状；吞吐、延迟的绝对值以不开 profile 的 bench 为准"])
+TORCH_CAVEAT = (["torch profiler 通过 CUPTI 逐个记录 kernel 和 CUDA API，CPU 侧耗时偏大；"
+                 "开了 record_shapes / with_stack 时 CPU 开销更明显",
+                 "torch profiler 一般只采 PROFILE_STEPS 个 step，样本少，单个 step 的抖动影响大"],
+                ["看占比、相对变化和时间线形状；吞吐、延迟的绝对值以不开 profile 的 bench 为准"])
 PROFILER = "nsys"
-PROFILE_CAVEAT = (["--cuda-graph-trace=node 会把 graph 拆成单个 kernel 记录，kernel 和 API 耗时都偏大"],
-                  ["看占比、相对变化和时间线形状；吞吐、延迟的绝对值以不开 profile 的 bench 为准"])
+PROFILE_CAVEAT = NSYS_CAVEAT
 
 
 def categorize(*names: str) -> str:
@@ -815,130 +820,19 @@ def run_phase(db: Db, args, src: str, out_dir: str, range_ms: tuple[float, float
 
 
 # ---------------- 自动诊断 ----------------
-def _finding(level: str, title: str, evidence: list[str], advice: list[str]) -> dict:
-    return {"level": level, "title": title, "evidence": evidence, "advice": advice}
+def _rules():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import profile_rules
+    return profile_rules
 
 
-def _straggler(m: dict) -> tuple[bool, list[str]]:
-    """卡间等待：各卡通信总时长差得多，或者某次通信远慢于该 kernel 的平均值。"""
-    ev = []
-    lo, hi = m["comm_ms"]["min"], m["comm_ms"]["max"]
-    spread = (hi - lo) / hi if hi > 0 else 0.0
-    if spread >= 0.30:
-        ev.append(f"各卡通信 kernel 总时长 {lo:.1f} – {hi:.1f} ms（最多比最少多 {100 * spread:.0f}%）")
-    slow = m["slowest_comm"][0] if m["slowest_comm"] else None
-    if slow and slow["dur_ms"] >= 2.0 and slow["dur_ms"] * 1000 >= 20 * slow["avg_us"]:
-        ev.append(f"最慢一次通信：GPU{slow['gpu']} 在 {slow['start_ms']:.1f} ms 处 {slow['dur_ms']:.2f} ms，"
-                  f"该 kernel 平均只有 {slow['avg_us']:.1f} us（`{slow['name'][:60]}`）")
-    return bool(ev), ev
-
-
-def diagnose(phases: dict[str, dict], cold: dict | None, dec: dict | None, steps: list[dict]) -> list[dict]:
-    full = phases["full"]
-    main_name = "decode" if "decode" in phases else ("steady" if "steady" in phases else "full")
-    m = phases[main_name]
-    label = {"full": "全段", "steady": "稳态段", "decode": "纯 decode 段"}[main_name]
-    out = []
-
-    # R1 冷启动
-    first_ms = (steps[0]["end"] - steps[0]["start"]) / 1e6 if steps else None
-    dec_ms = dec["nvtx_ns"] / 1e6 if dec else None
-    if cold:
-        ev = [f"{cold['count']} 次慢加载 CUDA API（{'、'.join(cold['apis'])}，单次 > 2 ms），各线程合计 "
-              f"{cold['total_ms']:.0f} ms，最长一次 {cold['max_ms']:.0f} ms，最后一次结束于 {cold['end_ms']:.0f} ms"]
-        if "steady" in phases:
-            ev.append(f"GPU 平均忙碌率：全段 {full['busy_pct']['avg']}% → 去掉冷启动后 "
-                      f"{phases['steady']['busy_pct']['avg']}%")
-        if first_ms and dec_ms:
-            ev.append(f"第一个 step {first_ms:.1f} ms，稳态 decode step {dec_ms:.1f} ms")
-        hit, s_ev = _straggler(full)
-        if hit and not _straggler(m)[0]:
-            ev += [f"（冷启动期间）{x}" for x in s_ev]
-        severe = cold["total_ms"] >= 100 or (first_ms and dec_ms and first_ms >= 5 * dec_ms)
-        out.append(_finding("问题" if severe else "信息", "采集区间混进了冷启动（首次加载 kernel / JIT）", ev, [
-            "full/ 的忙碌率、空泡、通信数字被冷启动污染，结论以 steady/ 或 decode/ 为准",
-            "下次采样加大预热：WARMUP_REQUESTS ≥ 2×CONCURRENCY，预热请求的输入长度与正式负载一致，"
-            "让各种 batch 形状在开始采集前都跑过一次",
-        ]))
-
-    # R2 瓶颈归类
-    busy = m["busy_pct"]["avg"]
-    g = m["gap_ms_per_gpu"]
-    small, large = g["<10us"] + g["10-100us"], g["0.1-1ms"] + g[">1ms"]
-    cats = "、".join(f"{c['name']} {c['pct']}%" for c in m["categories"][:3])
-    tk = m["top_kernels"][0] if m["top_kernels"] else None
-    ev = [f"{label} GPU 平均忙碌率 {busy}%（{m['busy_pct']['min']} – {m['busy_pct']['max']}%），"
-          f"每卡空闲 {m['idle_ms_per_gpu']:.1f} ms / {m['span_ms']:.1f} ms",
-          f"空闲构成（每卡）：<100us 小空泡 {small:.1f} ms，≥100us 大空泡 {large:.1f} ms",
-          f"kernel 时间占比前三：{cats}"]
-    if tk:
-        ev.append(f"最大的单个 kernel：`{tk['name'][:70]}`（{tk['cat']}）占 {tk['pct']}%，"
-                  f"{tk['count']} 次，平均 {tk['avg_us']} us")
-    if busy >= 90:
-        out.append(_finding("信息", f"GPU-bound：{label} GPU 几乎一直在跑 kernel", ev, [
-            "提速只能靠 kernel 本身：从 summary.md 的 Top kernel 往下看，最大那项用 ncu 判断是算力还是带宽受限",
-        ]))
-    elif busy < 75:
-        if small >= large:
-            out.append(_finding("问题", "GPU 空等，主要是 kernel 之间的小空泡（CPU 发射跟不上）", ev, [
-                "确认 decode 走了 CUDA graph（CUDA API 表里有 cudaGraphLaunch）；batch 太小时 launch 开销占比会很高",
-                "在 timeline.svg 里看空泡处 CPU 线程在调什么 API",
-            ]))
-        else:
-            out.append(_finding("问题", "GPU 空等，主要是 ≥100us 的大空泡（同步 / 调度 / 等请求）", ev, [
-                "看 timeline.svg / trace.json 里大空白前后的 CPU API：cudaStreamSynchronize、"
-                "cudaEventSynchronize、cudaMemcpy DtoH 一般就是同步点",
-                "并发不够时 GPU 也会等请求，对比 bench 的实际并发",
-            ]))
-    else:
-        out.append(_finding("信息", f"GPU 较忙（{busy}%），仍有少量空闲", ev, []))
-
-    # R3 暴露通信
-    e = m["exposed_comm_pct_avg"]
-    ev = [f"{label}的通信没被计算盖住的时间占每卡时长 {e}%"]
-    if e >= 15:
-        out.append(_finding("问题", "通信在关键路径上", ev, [
-            "先排除卡间等待（下一条）；确实是通信本身慢再看并行切分（TP/EP）、通信算法（custom allreduce、"
-            "allreduce 融合）和通信与计算的 overlap",
-        ]))
-    elif e >= 5:
-        out.append(_finding("信息", "有一部分通信暴露在关键路径上", ev, []))
-    else:
-        out.append(_finding("信息", "通信基本被计算盖住", ev, []))
-
-    # R4 卡间等待
-    hit, ev = _straggler(m)
-    if hit:
-        out.append(_finding("问题", f"卡间等待：{label}的通信时长里有等慢卡的时间", ev, [
-            "通信 kernel 时长 = 等别的卡到齐 + 真正传数据，快卡会在 allreduce 里等慢卡",
-            "在 trace.json（Perfetto）里看同一次通信各卡的开始时间，谁最晚开始谁就是慢卡；"
-            "常见原因：MoE 专家负载不均、某张卡多做了采样/调度、CPU 线程被抢占",
-        ]))
-
-    # R5 decode 步长与异步调度
-    if dec:
-        period_ms = dec["period"] / 1e6
-        ratio = period_ms / dec_ms if dec_ms else 0
-        tok_s = dec["gen_reqs"] / (period_ms / 1e3)
-        d_busy = phases["decode"]["busy_pct"]["avg"]
-        ev = [f"{len(dec['steps'])} 个连续纯 decode step，步长中位数 {period_ms:.2f} ms，"
-              f"每步 {dec['gen_reqs']:.0f} 个请求 → 约 {tok_s:,.0f} tok/s（采集开销下）",
-              f"execute_model 的 NVTX 时长中位数 {dec_ms:.2f} ms（步长的 {100 / ratio:.0f}%），"
-              f"同期 GPU 忙碌率 {d_busy}%"]
-        if ratio >= 1.5 and d_busy >= 90:
-            out.append(_finding("信息", "decode 是异步调度：CPU 提交完就返回，GPU 一直在跑，CPU 不是瓶颈", ev, [
-                "不能用 NVTX 时长或 CPU 空闲判断 decode 速度，decode 提速要看 GPU kernel",
-            ]))
-        elif ratio >= 1.5 and d_busy < 75:
-            out.append(_finding("问题", "decode 步间 GPU 空等：CPU 侧（调度 / 采样 / 输出处理）跟不上", ev, [
-                "看 timeline.svg 里两个 step 之间 CPU 线程在做什么；考虑开 async scheduling、减少每步的 Python 开销",
-            ]))
-        else:
-            out.append(_finding("信息", "decode 步长", ev, []))
-
-    # R6 采集开销
-    out.append(_finding("信息", f"数字是在 {PROFILER} 采集下测的", *PROFILE_CAVEAT))
-    return out
+def diagnose(phases: dict[str, dict], cold: dict | None, dec: dict | None, steps: list[dict],
+             db: "Db | None" = None, meta: dict | None = None) -> tuple[list[dict], list[dict]]:
+    """规则在 tools/profile_rules.py（docs/profile-analysis-rules.md）；返回 (findings, 执行出错的规则)。"""
+    pr = _rules()
+    ctx = pr.Context(db=db, phases=phases, cold=cold, dec=dec, steps=steps, meta=meta or {},
+                     profiler=PROFILER, caveat=PROFILE_CAVEAT)
+    return pr.evaluate(ctx), ctx.errors
 
 
 def phase_row(name: str, m: dict) -> str:
@@ -949,13 +843,43 @@ def phase_row(name: str, m: dict) -> str:
             f"{cat['name']} {cat['pct']}% | {md_name(tk, 50)} |")
 
 
+def steady_range(a_ms: float, b_ms: float, cold: dict | None) -> tuple[float, float] | None:
+    """冷启动占了采集区间 5% 以上、且之后还剩足够长的稳态时，才单独出 steady 段。"""
+    if cold and cold["end_ms"] - a_ms > 0.05 * (b_ms - a_ms) and b_ms - cold["end_ms"] > MIN_STEADY_MS:
+        return cold["end_ms"], b_ms
+    return None
+
+
+def compute_phases(db: Db, top: int, cold: dict | None, dec: dict | None) -> dict[str, dict]:
+    """只算分阶段指标、不写文件（服务端重跑规则用）；阶段划分与 analyze 一致。dec 需已带 start_ms / end_ms。"""
+    full = Report(db, top, None)
+    full.load()
+    phases = {"full": full.metrics()}
+    rng = steady_range(full.rel_ms(full.a), full.rel_ms(full.b), cold)
+    if rng:
+        rep = Report(db, top, rng)
+        rep.load()
+        phases["steady"] = rep.metrics()
+    if dec:
+        rep = Report(db, top, (dec["start_ms"], dec["end_ms"]))
+        rep.load()
+        phases["decode"] = rep.metrics()
+    return phases
+
+
 def write_diagnosis(out_dir: str, src: str, phases: dict[str, dict], cold: dict | None,
-                    dec: dict | None, steps: list[dict], findings: list[dict]) -> None:
+                    dec: dict | None, steps: list[dict], findings: list[dict],
+                    rule_errors: list[dict] | None = None) -> None:
+    pr = _rules()
+
     counts = defaultdict(int)
     for st in steps:
         counts[st["phase"]] += 1
     data = {
         "source": os.path.abspath(src),
+        "profiler": PROFILER,
+        "rules_version": pr.RULES_VERSION,
+        "rule_errors": rule_errors or [],
         "cold_start": cold,
         "steps": dict(counts),
         "decode_run": None if not dec else {
@@ -972,7 +896,8 @@ def write_diagnosis(out_dir: str, src: str, phases: dict[str, dict], cold: dict 
     L.append("## 结论")
     L.append("")
     for i, fd in enumerate(sorted(findings, key=lambda x: x["level"] != "问题"), 1):
-        L.append(f"### {i}. 【{fd['level']}】{fd['title']}")
+        rid = f"{fd['rule']} " if fd.get("rule") else ""
+        L.append(f"### {i}. 【{fd['level']}】{rid}{fd['title']}")
         L.append("")
         L += [f"- {x}" for x in fd["evidence"]]
         if fd["advice"]:
@@ -997,6 +922,10 @@ def write_diagnosis(out_dir: str, src: str, phases: dict[str, dict], cold: dict 
     L.append(f"![timeline]({shown}/timeline.svg)")
     L.append("")
     L.append("各阶段目录里有 summary.md（完整表格）、timeline.svg、trace.json（拖进 https://ui.perfetto.dev 交互查看）。")
+    L.append("")
+    L.append(f"规则版本 {pr.RULES_VERSION}，规则定义与阈值出处见 AutoRes docs/profile-analysis-rules.md。")
+    for err in rule_errors or []:
+        L.append(f"- ⚠ 规则 {err['rule']} 执行失败：{err['error']}")
     with open(os.path.join(out_dir, "diagnosis.md"), "w") as f:
         f.write("\n".join(L) + "\n")
 
@@ -1013,6 +942,18 @@ def add_report_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--cpu-lanes", type=int, default=8, help="SVG 里画几条 CPU 线程（按窗口内 CUDA API 耗时取前 N）")
     ap.add_argument("--trace-start-ms", type=float, help="trace.json 窗口起点，默认自动")
     ap.add_argument("--trace-ms", type=float, default=1000.0, help="trace.json 窗口长度上限 ms；<=0 不生成")
+    ap.add_argument("--meta", help="可选：AutoRes metadata.json（启动命令 / 量化声明），给 CUDA graph、量化等规则用")
+
+
+def load_meta(path: str | None) -> dict:
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"[WARN] 读不了 --meta {path}：{e}，依赖 metadata 的规则跳过")
+        return {}
 
 
 def analyze(args, db: Db, src: str, out_dir: str) -> None:
@@ -1042,8 +983,9 @@ def analyze(args, db: Db, src: str, out_dir: str) -> None:
     if cold:
         print(f"[cold] {cold['count']} 次慢加载 API，合计 {cold['total_ms']} ms，最后结束于 {cold['end_ms']} ms")
 
-    if cold and cold_end - a_ms > 0.05 * (b_ms - a_ms) and b_ms - cold_end > MIN_STEADY_MS:
-        steady = run_phase(db, args, src, os.path.join(out_dir, "steady"), (cold_end, b_ms),
+    s_rng = steady_range(a_ms, b_ms, cold)
+    if s_rng:
+        steady = run_phase(db, args, src, os.path.join(out_dir, "steady"), s_rng,
                            args.svg_start_ms, args.svg_ms, args.trace_start_ms, 0 if dec else args.trace_ms)
         phases["steady"] = steady.metrics()
 
@@ -1060,10 +1002,10 @@ def analyze(args, db: Db, src: str, out_dir: str) -> None:
                            svg_start, svg_ms, trace_start, trace_ms)
         phases["decode"] = decode.metrics()
 
-    findings = diagnose(phases, cold, dec, steps)
-    write_diagnosis(out_dir, src, phases, cold, dec, steps, findings)
+    findings, errors = diagnose(phases, cold, dec, steps, db=db, meta=load_meta(getattr(args, "meta", None)))
+    write_diagnosis(out_dir, src, phases, cold, dec, steps, findings, errors)
     for fd in findings:
-        print(f"  【{fd['level']}】{fd['title']}")
+        print(f"  【{fd['level']}】{fd.get('rule', '')} {fd['title']}")
     print(f"[done] {out_dir}/diagnosis.md")
 
 

@@ -36,6 +36,16 @@ description: >-
 [5] 按下方模板汇报：先结论，再证据，再下一步
 ```
 
+**要入库就用 `RUN_TO_NAS=1`**（推荐）：脚本出完报告后调 `tools/profile_to_nas.py`，把 `metadata.json` + `report/` + `profile.sqlite`
+写进 `NAS_DIR/<时间戳>/`，AutoRes scanner 自动入 `profile_runs` 表。之后不用拷文件，直接走 AutoRes：
+
+```
+list_profiles → show_profile（返回 HTML 链接给用户点）→ analyze_profile（按当前规则版本重算）
+             → 规则外的问题：get_profile_rules + profile_sql（只读 SQL）
+```
+
+MCP 和 AutoRes 对话页都有这组工具。不支持上传；没在 GPU 机上 `RUN_TO_NAS=1` 的结果只能走上面的本地流程。
+
 ### 1. 配置（改脚本配置区，不要改逻辑）
 
 | 变量 | 说明 |
@@ -49,6 +59,10 @@ description: >-
 | `NSYS_BIN` | nsys 不在 PATH 时写绝对路径 |
 | `NSYS_CUDA_GRAPH_TRACE` | `node`：graph 内每个 kernel 都可见（开销大）；`graph`：整张图一块 |
 | `AUTO_REPORT` | 1 = 采完自动跑 `nsys_report.py` 并打包 |
+| `RUN_TO_NAS` | 1 = 报告出完后落盘 NAS 入库（要求 `AUTO_REPORT=1`、`NAS_DIR` 可写） |
+| `NAS_DIR` | 默认 `/mnt/nas/benchmark_root`（= AutoRes `scanner.benchmark_root`） |
+| `GPU_TYPE` | 留空按显存自动判断 H20-96G / H20-141G；必须是 `tools/gpu_types.json` 里的型号 |
+| `MODEL_VERSION` / `FRAMEWORK_VERSION` / `MODEL_CONFIG` | 入库元信息；框架版本留空读 pip 包版本，`MODEL_CONFIG` 默认 `$MODEL_PATH/config.json` |
 
 ### 2. 给用户的命令（GPU 机器）
 
@@ -127,18 +141,23 @@ python3 tools/torch_report.py <OUT_DIR>/traces              # 产物在 <OUT_DIR
 
 ## 诊断规则（代码实现，Agent 照读）
 
-| 规则 | 触发条件 | 含义 |
+规则全集、阈值和出处在 `docs/profile-analysis-rules.md`，实现在 `tools/profile_rules.py`（`RULES_VERSION` 写进 diagnosis.json）。
+每条结论带规则 id，汇报时引用 id 和证据里的数字。
+
+| 组 | 规则 | 看什么 |
 |---|---|---|
-| 冷启动 | 有慢加载 API；合计 ≥ 100 ms 或首 step ≥ 5× decode step 记为【问题】 | full/ 被污染，结论用 steady/decode；加大预热重采 |
-| GPU-bound | 主阶段忙碌率 ≥ 90% | 时间都在 kernel 上，优化方向是 Top kernel |
-| 小空泡 | 忙碌率 < 75%，且 <100us 的空泡多于 ≥100us 的 | CPU 发射跟不上 / 没走 CUDA graph / batch 太小 |
-| 大空泡 | 忙碌率 < 75%，且 ≥100us 的空泡占多数 | 同步点、调度、等请求 |
-| 暴露通信 | ≥ 15%【问题】，5–15%【信息】 | 通信在关键路径上 |
-| 卡间等待 | 各卡通信总时长差 ≥ 30%，或单次通信 ≥ 2 ms 且 ≥ 20× 该 kernel 平均 | 通信时长里有等慢卡的时间，不是带宽问题 |
-| decode 异步 | 步长 ≥ 1.5× NVTX 时长：忙碌率 ≥ 90% 记为 CPU 非瓶颈；< 75% 记为 CPU 侧瓶颈 | 不能用 NVTX 时长判断 decode 快慢 |
-| 采集开销 | 恒有 | 看占比和相对变化，绝对吞吐以不开 profile 的 bench 为准 |
+| P 采集 | P01 冷启动混入、P02 采集开销、P03 kernel 分类覆盖不足 | full/ 是否被污染；绝对耗时偏大；"其他"类太多 |
+| B 忙碌与空闲 | B01 忙碌率归类、B02 空闲拆分（host 等待 / kernel 等待）、B03 GPU 饥饿（> 500 ms）、B04 低利用率时间段、B05 decode 步长与异步调度 | GPU 在等谁 |
+| C 同步与内存 | C01 同步 API、C02 同步 memcpy、C03 同步 memset、C04 pageable 内存拷贝 | CPU 卡在同步点上 / 没走 pinned |
+| D 拷贝 | D01 每步 H2D / D2H 数据量、D02 同尺寸重复拷贝、D03 小拷贝洪泛、D04 D2D 占比、D05 拷贝没和计算重叠 | 搬运是否多余 |
+| E 通信与负载 | E01 暴露通信、E02 卡间等待、E03 计算负载不均 | 通信在关键路径 / 慢卡 |
+| F launch / graph / 量化 | F01 短 kernel、F02 发射延迟、F03 decode 没走 CUDA graph、F04 量化交叉检查 | CPU 发射瓶颈 / 配置没生效 |
 
 “主阶段”取 decode，没有 decode 时取 steady，再没有取 full。
+
+代码规则覆盖不到的（MoE 专家不均、attention 是否贴近带宽上限、重复 kernel 序列、跨 run 对比、什么时候上 ncu）
+写在 `autores/server/profile/rules_text.md`（T01–T05，含 SQL 模板）。已入库的 profile 用 `profile_sql` 按模板查；
+本地只有 SQLite 时，同样的 SQL 去掉视图换成原表也能跑。
 
 ## 解读要点（代码给不了，需要 Agent 判断）
 
@@ -176,4 +195,5 @@ python3 tools/torch_report.py <OUT_DIR>/traces              # 产物在 <OUT_DIR
 | kernel 耗时比线上 bench 慢 | `--cuda-graph-trace=node` 的采集开销，属正常 |
 | 报告太大 | 调小 `PROFILE_STEPS`，或者用 `NSYS_CUDA_GRAPH_TRACE=graph`（但看不到 graph 内 kernel） |
 | 用户给的包里没有 trace（例如 `AutoRes-<commit>.tar.gz`） | 那是仓库源码快照，不是采样结果。让用户打包 `profile_torch_*` / `profile_nsys_*` 结果目录，或者直接拷 `<NAME>_report.tgz` |
+| `RUN_TO_NAS=1` 后 AutoRes 里查不到 | 看 `<OUT_DIR>/to_nas.log` 是否打印 `[OK] profile 落盘完成`；再看 scanner 日志该目录是否入库失败 |
 | torch 报告没有 decode/ | 采到的纯 decode step 少于 5 个：调大 `PROFILE_STEPS`；sglang 没有 vLLM step 标注，本来就不会有 decode/ |

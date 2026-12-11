@@ -12,6 +12,7 @@ import time
 from autores.config import get_config
 from autores.common.logging import setup_logging, get_logger
 from autores.db import client as dbc
+from autores.db import schema
 from autores.db.client import DuplicateRunError
 from autores.scanner import discovery
 from autores.scanner.parser import parse_run_dir, ParseError
@@ -30,8 +31,12 @@ def ingest_dir(db, root: str, dir_name: str) -> bool:
         log.warning("解析失败，跳过（下轮重试）", extra={"fields": {"dir": dir_name, "error": str(e)}})
         return False
 
+    is_profile = doc.get("benchmark_kind") == schema.PROFILE_KIND
     try:
-        db.insert_run(doc, kind=doc.get("benchmark_kind"))
+        if is_profile:
+            db.insert_profile_run(doc)
+        else:
+            db.insert_run(doc, kind=doc.get("benchmark_kind"))
     except DuplicateRunError:
         # 崩溃边界（§6.2）：表已写、ingest_log 没写。视为已入库，补写台账。
         log.info("记录已存在，补写台账", extra={"fields": {"dir": dir_name}})
@@ -42,9 +47,10 @@ def ingest_dir(db, root: str, dir_name: str) -> bool:
         return False
 
     db.mark_ingested(dir_name, doc["_id"])
+    detail = ({"profiler": doc["profiler"], "problems": doc["problem_count"]} if is_profile
+              else {"metrics": len(doc["metrics"])})
     log.info("入库成功", extra={"fields": {
-        "dir": dir_name, "metrics": len(doc["metrics"]),
-        "kind": doc.get("benchmark_kind"),
+        "dir": dir_name, "kind": doc.get("benchmark_kind"), **detail,
     }})
     return True
 

@@ -125,6 +125,8 @@ def parse_run_dir(dir_path: str) -> dict:
     run_timestamp = _parse_timestamp(dir_name)
 
     meta = _parse_metadata(os.path.join(dir_path, "metadata.json"))
+    if (meta.get("benchmark_kind") or "").strip().lower() == schema.PROFILE_KIND:
+        return parse_profile_dir(dir_path, meta)
     try:
         kind = schema.resolve_kind(meta.get("benchmark_kind")).name
     except ValueError as e:
@@ -178,6 +180,91 @@ def parse_run_dir(dir_path: str) -> dict:
         doc["router"] = {k: router.get(k) for k in ("policy", "prefill_policy", "decode_policy")}
         extra["router"] = {k: router.get(k) for k in ("launch_cmd", "_extra")}
     return doc
+
+
+PROFILE_DIAGNOSIS = os.path.join("report", "diagnosis.json")
+PROFILE_SQLITE = "profile.sqlite"
+
+
+def _main_phase(phases: dict) -> str | None:
+    for name in ("decode", "steady", "full"):
+        if name in phases:
+            return name
+    return None
+
+
+def parse_profile_dir(dir_path: str, meta: dict) -> dict:
+    """
+    profile 目录（tools/profile_to_nas.py 落盘）→ profile_runs 文档（D29）。
+    必须有 report/diagnosis.json 和 profile.sqlite；诊断摘要取主阶段（decode > steady > full）。
+    """
+    dir_name = os.path.basename(os.path.normpath(dir_path))
+    run_timestamp = _parse_timestamp(dir_name)
+    prof = meta.get("profile") or {}
+    profiler = prof.get("profiler")
+    if profiler not in schema.PROFILERS:
+        raise ParseError(f"metadata.profile.profiler 非法: {profiler!r}（可选 {schema.PROFILERS}）")
+    if meta.get("deployment_mode", "colocated") != "colocated":
+        raise ParseError("profile 只支持单机/分布式（deployment_mode=colocated）")
+    if not os.path.isfile(os.path.join(dir_path, PROFILE_SQLITE)):
+        raise ParseError(f"缺少 {PROFILE_SQLITE}: {dir_path}")
+    diag_path = os.path.join(dir_path, PROFILE_DIAGNOSIS)
+    try:
+        with open(diag_path, "r", encoding="utf-8") as f:
+            diag = json.load(f)
+    except FileNotFoundError as e:
+        raise ParseError(f"缺少 {PROFILE_DIAGNOSIS}: {dir_path}") from e
+    except json.JSONDecodeError as e:
+        raise ParseError(f"{PROFILE_DIAGNOSIS} 解析失败: {e}") from e
+
+    phases = diag.get("phases") or {}
+    findings = diag.get("findings") or []
+    main = _main_phase(phases)
+    m = phases.get(main) or {}
+    extra = dict(meta.get("extra", {}))
+    if not extra.get("model_arch"):
+        arch = _load_model_arch(dir_path)
+        if arch:
+            extra["model_arch"] = arch
+    return {
+        "_id": dir_name,
+        "run_timestamp": run_timestamp,
+        "benchmark_kind": schema.PROFILE_KIND,
+        "model": meta["model"],
+        "model_version": meta.get("model_version") or "",
+        "model_params_b": meta.get("model_params_b"),
+        "model_weight_gb": meta.get("model_weight_gb"),
+        "model_dtype": meta.get("model_dtype"),
+        "framework": meta["framework"],
+        "framework_version": meta["framework_version"],
+        "gpu_type": meta["gpu_type"],
+        "launch_cmd": meta["launch_cmd"],
+        "deployment_mode": "colocated",
+        "bench_framework": meta.get("bench_framework"),
+        "bench_flush_cache": meta.get("bench_flush_cache"),
+        "gpu_count": meta.get("gpu_count") or extra.get("gpu_count"),
+        "instances": meta.get("instances") or 1,
+        "kv_shared_backend": meta.get("kv_shared_backend"),
+        "params": meta.get("params", {}),
+        "extra": extra,
+        "profiler": profiler,
+        "concurrency": prof.get("concurrency"),
+        "input_len": prof.get("input_len"),
+        "output_len": prof.get("output_len"),
+        "prompts": prof.get("prompts"),
+        "profile_steps": prof.get("profile_steps"),
+        "main_phase": main,
+        "busy_pct": (m.get("busy_pct") or {}).get("avg"),
+        "exposed_comm_pct": m.get("exposed_comm_pct_avg"),
+        "idle_ms_per_gpu": m.get("idle_ms_per_gpu"),
+        "decode_step_ms": (diag.get("decode_run") or {}).get("period_ms"),
+        "problem_count": sum(1 for fd in findings if fd.get("level") == "问题"),
+        "rules_version": diag.get("rules_version") or "legacy",
+        "findings": findings,
+        "phases": phases,
+        "profile": prof,
+        "created_at": datetime.now(timezone.utc),
+    }
 
 
 def _split_pd(pd_meta: dict) -> tuple[dict, dict]:

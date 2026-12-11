@@ -62,10 +62,21 @@ class ReportConfig:
     ttl_minutes: int = 120
 
 
+@dataclass
+class ProfileConfig:
+    # 按当前规则版本重跑诊断的缓存（{cache_dir}/{run_id}/{rules_version}/diagnosis.json）
+    cache_dir: str = "var/data/profile_cache"
+    # 单文件 HTML 缓存（{html_dir}/{run_id}_{rules_version}.html）
+    html_dir: str = "var/data/profile_html"
+    sql_row_limit: int = 200
+    sql_timeout_seconds: float = 10.0
+
+
 _PATH_FIELDS: dict[str, tuple[str, ...]] = {
     "database": ("path",),
     "scanner": ("benchmark_root",),
     "report": ("output_dir",),
+    "profile": ("cache_dir", "html_dir"),
 }
 
 
@@ -92,6 +103,7 @@ class Config:
     server: ServerConfig = field(default_factory=ServerConfig)
     session: SessionConfig = field(default_factory=SessionConfig)
     report: ReportConfig = field(default_factory=ReportConfig)
+    profile: ProfileConfig = field(default_factory=ProfileConfig)
     config_path: str = "config.yaml"
 
 
@@ -102,6 +114,7 @@ _SECTION_TYPES = {
     "server": ServerConfig,
     "session": SessionConfig,
     "report": ReportConfig,
+    "profile": ProfileConfig,
 }
 
 

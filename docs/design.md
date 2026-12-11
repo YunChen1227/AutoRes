@@ -76,6 +76,7 @@
 | D26 | 删除测试记录（页面专属） | 上传填错 CSV / 启动命令时可删：同时清除**落盘目录 + runs 表行 + ingest_log 台账**。顺序必须**先删目录、再单事务清库**（反过来会让 Scanner 把记录扫回来）。**仅**允许删 `extra.ingest_source == "manual_upload"` 的记录；Scanner 从 NAS 扫入的原始产物不可通过本接口删。**MCP 与内置 Agent 一律不提供**删除能力（比 gpu_type 的 confirm 更严——这里毁掉的是压测原始产物） | 见 §5.4.5；自检 `test/check_delete_run.py` |
 | D27 | 弱扩展归一按机器数，**不按卡数** | `normalize_gpu_scale` 的唯一基准是机器数：`machines = gpu_count / cards_per_machine`，**允许小数**（H20 4 卡 = 0.5 机、2 卡 = 0.25 机）。归一到组内最大机器数，吞吐类 × 比例、`concurrency` 同比对齐、延迟类保持原值。**取消**"同型号按卡数 / 跨型号不能整除则回退按卡数"的旧分支 | 卡数跨型号不可比：H20 8 卡/机与 MLU580 16 卡/机，"1 台机器"才是采购与机房的同口径单位，按卡数比会把 16 卡/机的机器当成两倍规模。同型号下机器数与卡数成正比，结果与旧逻辑等价，所以不必保留两套单位。见 §5.4.6；自检 `test/check_gpu_scale.py` |
 | D28 | 多实例集群 / 跨实例共享 KV 池作为一等部署形态 | colocated 新增 `instances`（router 后挂的相同实例台数，PD 为 NULL）与 `kv_shared_backend`（共享 KV 池后端归一名，NULL=不共享）两列，`router_policy` 放开给 colocated。`gpu_count = 单实例卡数 × instances`（单实例卡数存 `extra.instance_gpu_count`），机器数照 D27 折算。bench 只打 router，CSV 并发 / 吞吐是集群总量。connector 分类严格按 vLLM `kv_connector/factory.py` 注册名：`MooncakeStoreConnector` / `LMCacheConnectorV1` 等是共享池（kv_both **不是** PD），`NixlConnector` / `MooncakeConnector` 等才是 PD 传输；SGLang 认 `--enable-hierarchical-cache` + `--hicache-storage-backend` 与 `--enable-unified-cache-external-linker`。新增指标 `KV_Shared_Hit_Rate(%)`；vLLM 的 `KV_Cache_Hit_Rate(%)` 改为 (本地 + external 命中) ÷ queries | 旧逻辑见到 `--kv-transfer-config` 就判 PD，把 Mooncake 共享池误拒；多实例只按单实例卡数入库，机器数归一失真。见 §5.4.7；自检 `tools/verify_param_map.py` |
+| D29 | nsys / torch profile 入库与分析 | profile 和压测记录**同一套管理规则**（NAS 时间戳目录 + `metadata.json` → Scanner → SQLite + `ingest_log`），`benchmark_kind="profile"` 单独进 `profile_runs` 表，维度 = 元信息 + 启动参数 + `profiler` / 负载点，D20 同维度只留最新。NAS 只放 `report/` + `profile.sqlite`（不放 `.nsys-rep` / 原始 trace），**不支持上传**。诊断规则写成代码（`tools/profile_rules.py`，带 `RULES_VERSION`），GPU 机出报告与服务端重算共用一份；代码表达不了的写成文本规则 + SQL 模板（`rules_text.md`），由 agent 用只读 `profile_sql` 查证。MCP 与 chat 同一组工具：`list_profiles` / `show_profile`（只返回 HTML 链接）/ `analyze_profile` / `get_profile_rules` / `profile_sql` | profile 的价值在跨版本、跨配置对比，散落在 GPU 机上就没法回看；规则落代码才能稳定复现、可测试，LLM 只做规则外的解读。HTML 在服务端生成：MCP 跑在服务器上，打不开用户本机浏览器。见 §5.4.8；自检 `test/check_profile_e2e.py`、`test/check_profile_api.py` |
 
 ---
 
@@ -464,6 +465,37 @@ scale    = max(machines of the group) / machines
 - **报告 / 分析**：对齐分组键含 `instances` / `kv_shared_backend` / `router_policy`；`unit_desc` 写作 `16卡(2机,2实例)`；饱和分析给出 `wall_c_per_instance`（≈ 集群 wall ÷ instances），并在共享池 + 不 flush 时提示池内残留
 - **老数据**：migrate 补列时把非 PD 行的 `instances` 回填 1；读出时 NULL 也按 1
 
+#### 5.4.8 nsys / torch profile（D29）
+
+**落盘**：`tools/nsys_profile_bench.sh` / `torch_profile_bench.sh` 设 `RUN_TO_NAS=1`（要求 `AUTO_REPORT=1`）时，
+出完报告调 `tools/profile_to_nas.py`：先写 `{nas}/.{ts}.tmp/`，齐了再 rename 成 `{nas}/{ts}/`（Scanner 只认时间戳目录，不会扫到半成品）。
+
+```
+{ts}/
+  metadata.json     benchmark_kind=profile；元信息、启动命令（api key 打码）、params（与压测同一套提取规则）、
+                    profile{profiler, concurrency, input_len, output_len, prompts, profile_steps, options}
+  report/           diagnosis.json/md + full|steady|decode/{summary.md, timeline.svg, trace.json}（不含 *.sqlite）
+  profile.sqlite    nsys 导出的 SQLite，或 torch_report.py 转出来的同结构 SQLite
+  bench.json/.log、model_config.json（有则带上）
+```
+
+**入库**：`parse_profile_dir` 要求 `profile.sqlite` 和 `report/diagnosis.json` 都在，只支持 colocated。
+`profile_runs` 摘要列取自主阶段（decode > steady > full）：`busy_pct`、`exposed_comm_pct`、`idle_ms_per_gpu`、
+`decode_step_ms`、`problem_count`、`rules_version`；`findings` / `phases` / `profile` 存 JSON。
+
+**规则**（`docs/profile-analysis-rules.md`）：P 采集、B 忙碌与空闲、C 同步、D 拷贝、E 通信与负载、F launch / graph / 量化。
+`tools/profile_rules.py` 以 `@rule` 注册，单条规则异常只进 `rule_errors` 不影响其它规则；改规则必须升 `RULES_VERSION`。
+入库时存的是 GPU 机出报告那一刻的规则结果；服务端 `analyze_profile` 按当前版本重算，
+缓存在 `profile.cache_dir/{run_id}/{RULES_VERSION}/diagnosis.json`。
+
+**查看**：`GET /profiles/{run_id}/view` 返回单文件 HTML（元信息、诊断、分阶段指标、kernel 分类、内嵌主阶段 timeline.svg），
+缓存为 `profile.html_dir/{run_id}_{RULES_VERSION}.html`；`GET /profiles/{run_id}/trace/{phase}` 下载 trace.json 给 Perfetto。
+API 容器只读挂载 NAS。
+
+**只读 SQL**：`profile_sql` 以 `mode=ro` 打开 `profile.sqlite`，建 TEMP 视图 `kernels` / `apis` / `memcpy` / `nvtx` 和
+TEMP 表 `phases` / `steps`（时间换成相对第一个 kernel 的 ms），之后 `PRAGMA query_only=ON` + authorizer
+（拒绝 ATTACH / PRAGMA / 写 / 建表 / `load_extension`）+ 进度回调超时 + 行数上限；入口只收单条 SELECT / WITH。
+
 ### 5.5 Scanner：扫描、入库与半成品处理（D19）
 
 - **扫描主循环**：按 `scanner.interval_seconds`（默认 300s）轮询 `scanner.benchmark_root`（NAS 挂载点）；列出一级子目录 → 过滤时间戳格式目录 → 与已成功台账比对 → 处理未入库目录。
@@ -512,6 +544,9 @@ scale    = max(machines of the group) / machines
 - `vlm` → 表 `vlm_test_runs`，行键 `input_length` / `concurrency` / `image_count` / `video_count` / `image_resolution`
 
 `compare_on` / run 级 `filters` 只能取 run 级维度（`ALL_DIMENSIONS`，**不含**行键）；行键只能进 `metric_filters`。
+
+`profile` 不在 `BENCH_KINDS` 里（没有 metrics 行），单独进 `profile_runs` 表（D29，§5.4.8）：前半段列与 `test_runs` 相同（元信息 + 启动参数 + `extra`），
+后半段是 `profiler` / `concurrency` / `input_len` / `output_len` / `prompts` / `profile_steps` 和主阶段摘要；`run_id` 同样是时间戳目录名，共用 `ingest_log`。
 
 数据库为单文件（`database.path`，默认 `/data/autores.db`），建库建表建索引全部由代码启动时自动完成（幂等），零人工初始化。**文件须放本地磁盘，不要放 NAS**——网络文件系统上 SQLite 锁不可靠。
 
@@ -702,12 +737,17 @@ CREATE TABLE ingest_log (
 | GET | `/api/upload/options` | 上传表单可选项（框架列表，取自 §5.4.1 默认值表，前后端共用同一来源） |
 | GET | `/` | 返回 `frontend/index.html` |
 | GET | `/upload` | 返回 `frontend/upload.html`（手工上传子页面） |
+| GET | `/profiles` | 返回 `frontend/profiles.html`（profile 只读列表，D29） |
+| GET | `/api/profiles` | profile 列表：`model` / `framework` / `gpu_type` / `profiler` 过滤，`latest_only` |
+| GET | `/profiles/{run_id}/view` | profile HTML（有缓存直接返回；`refresh=true` 重新生成） |
+| GET | `/profiles/{run_id}/trace/{phase}` | 下载 `full` / `steady` / `decode` 的 trace.json |
 
 **SSE 事件类型**（前端据此渲染）：
 
 - `status`：过程提示（如"正在查询库内显卡型号…"），对应 Agent 每次工具调用，让用户看到进展；
 - `message`：LLM 的文本回复（澄清反问或最终答复），按 token 流式推送；
 - `report`：`{download_url, filename, summary}`，前端渲染为下载卡片；
+- `profile_link`：`{url, title, cached}`（`show_profile` 产生），前端渲染为链接卡片，本轮不结束；
 - `error`：错误提示（LLM 端点超时、数据库异常等），前端以红色气泡展示；
 - `done`：本轮结束。
 
@@ -747,6 +787,12 @@ session:
 report:
   output_dir: "/data/reports"
   ttl_minutes: 120
+
+profile:                              # D29
+  cache_dir: "var/data/profile_cache"   # 按规则版本重算的诊断缓存
+  html_dir: "var/data/profile_html"     # profile HTML 缓存
+  sql_row_limit: 200
+  sql_timeout_seconds: 10
 ```
 
 ---

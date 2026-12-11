@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# Nsight Systems 采样脚本（H20 本机一键跑，探索用，不入库、不调 to_csv）
+# Nsight Systems 采样脚本（H20 本机一键跑；RUN_TO_NAS=1 时落盘 NAS，由 Scanner 入库 profile_runs）
 #
 # ★ 一个脚本走完全流程，直接在 H20 机器上执行：
 #   nsys 必须是 server 的父进程才能抓到 CUDA / NVTX / OS runtime，所以本脚本
@@ -19,6 +19,8 @@
 #        → nsys 结束采集、关 server、写 .nsys-rep
 #   6. nsys stats 导出 CSV 汇总 + SQLite
 #   7. tools/nsys_report.py 自动分析（AUTO_REPORT=1）→ report/ + <NAME>_report.tgz
+#   8. RUN_TO_NAS=1：tools/profile_to_nas.py 把 report/ + SQLite + metadata.json 写进 NAS 时间戳目录
+#      （和 bench 报告同一个根目录、同一套命名），Scanner 自动入库，MCP / chatbot 可查看和分析
 #
 # ★ 产物（都在 OUT_DIR 下）
 #   <NAME>_report.tgz               report/ + bench 结果打包（几 MB），拷回本地解压看 report/diagnosis.md
@@ -96,6 +98,14 @@ TOP_N=25
 # 采完自动跑 tools/nsys_report.py：分阶段报告 + 甘特图 + 自动诊断，并打包成 <NAME>_report.tgz 方便拷回
 AUTO_REPORT=1
 
+# ── 落盘入库（需 AUTO_REPORT=1）：report/ + SQLite + metadata.json → NAS，不落 .nsys-rep ──
+RUN_TO_NAS="${RUN_TO_NAS:-0}"
+NAS_DIR="/mnt/nas/benchmark_root"   # = Scanner 的 benchmark_root
+GPU_TYPE=""                   # tools/gpu_types.json 里的型号；留空按 nvidia-smi 显存判 H20-96G / H20-141G
+MODEL_VERSION=""
+FRAMEWORK_VERSION=""          # 留空读本机 pip 包版本
+MODEL_CONFIG="${MODEL_PATH}/config.json"   # 推导 dtype / 参数量 / context_length 等，和 bench 入库口径一致
+
 SERVER_READY_TIMEOUT=1800     # 等 server 起来的秒数（大模型加载 + 编译较慢）
 REPORT_WAIT_TIMEOUT=1800      # 等 nsys 写完报告的秒数
 
@@ -139,6 +149,15 @@ command -v "$NSYS_BIN" >/dev/null 2>&1 || { echo "[ERR] 找不到 nsys（NSYS_BI
 GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)"
 [[ -n "$GPU_NAME" ]] || { echo "[ERR] nvidia-smi 不可用，本脚本需在 H20 机器上执行" >&2; exit 1; }
 [[ "$GPU_NAME" == *H20* ]] || echo "[WARN] 当前 GPU 是 '$GPU_NAME'，不是 H20（脚本仍会继续）"
+if [[ -z "$GPU_TYPE" && "$GPU_NAME" == *H20* ]]; then
+    GPU_MEM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')"
+    (( ${GPU_MEM_MIB%.*} > 120000 )) && GPU_TYPE="H20-141G" || GPU_TYPE="H20-96G"
+fi
+if [[ "$RUN_TO_NAS" == "1" ]]; then
+    (( AUTO_REPORT )) || { echo "[ERR] RUN_TO_NAS=1 需要 AUTO_REPORT=1（入库读 report/diagnosis.json）" >&2; exit 1; }
+    [[ -n "$GPU_TYPE" ]] || { echo "[ERR] RUN_TO_NAS=1 需要设置 GPU_TYPE（tools/gpu_types.json 里的型号）" >&2; exit 1; }
+    [[ -d "$NAS_DIR" && -w "$NAS_DIR" ]] || { echo "[ERR] NAS_DIR=$NAS_DIR 不存在或不可写" >&2; exit 1; }
+fi
 if curl -s -o /dev/null --max-time 2 "${BASE_URL}/health"; then
     echo "[ERR] ${BASE_URL} 已有服务在跑；本脚本要自己在 nsys 下拉起 server，请换 SERVER_PORT" >&2
     exit 1
@@ -408,6 +427,30 @@ if (( AUTO_REPORT )); then
     fi
 fi
 
+NAS_RUN_DIR=""
+if [[ "$RUN_TO_NAS" == "1" ]]; then
+    if [[ -f "${OUT_DIR}/report/diagnosis.json" ]]; then
+        echo -e "\n── 落盘 NAS（tools/profile_to_nas.py）──"
+        TO_NAS_ARGS=(--profiler nsys --out-dir "$OUT_DIR" --sqlite "$SQLITE" --nas-dir "$NAS_DIR"
+                     --framework "$SERVER_FRAMEWORK" --bench-framework "$BENCH_FRAMEWORK"
+                     --framework-version "$FRAMEWORK_VERSION" --gpu-type "$GPU_TYPE"
+                     --model "$MODEL" --model-version "$MODEL_VERSION"
+                     --concurrency "$CONCURRENCY" --input-len "$INPUT_LEN" --output-len "$OUTPUT_LEN"
+                     --prompts "$PROMPTS" --warmup-requests "$WARMUP_REQUESTS"
+                     --options "{\"trace\": \"$NSYS_TRACE\", \"cuda_graph_trace\": \"$NSYS_CUDA_GRAPH_TRACE\", \"sample\": \"$NSYS_SAMPLE\", \"nvtx_layerwise\": $NVTX_LAYERWISE}")
+        [[ -n "$PROFILE_STEPS" ]] && TO_NAS_ARGS+=(--profile-steps "$PROFILE_STEPS")
+        [[ -f "$MODEL_CONFIG" ]] && TO_NAS_ARGS+=(--model-config "$MODEL_CONFIG")
+        TO_NAS_LOG="${OUT_DIR}/to_nas.log"
+        if python3 "${SCRIPT_DIR}/profile_to_nas.py" "${TO_NAS_ARGS[@]}" -- "${SERVER_CMD[@]}" | tee "$TO_NAS_LOG"; then
+            NAS_RUN_DIR="$(sed -n 's/^\[OK\] profile 落盘完成：\(.*\)（.*$/\1/p' "$TO_NAS_LOG")"
+        else
+            echo "[WARN] 落盘失败；修好后可手动重跑：python3 ${SCRIPT_DIR}/profile_to_nas.py ${TO_NAS_ARGS[*]} -- ${SERVER_CMD[*]}"
+        fi
+    else
+        echo "[WARN] 没有 report/diagnosis.json，跳过落盘 NAS"
+    fi
+fi
+
 echo -e "\n================= 生成的文件 ================="
 ls -lh "$OUT_DIR"
 if [[ -f "$BUNDLE" ]]; then
@@ -415,4 +458,7 @@ if [[ -f "$BUNDLE" ]]; then
     echo "       拷回本地看（几 MB，含诊断 / 分阶段 summary / 甘特图 SVG / Perfetto trace）：${BUNDLE}"
 else
     echo -e "\n[done] 把 ${SQLITE} 拷回本地后跑 python3 tools/nsys_report.py 出报告；有 GUI 可直接打开 ${REPORT}"
+fi
+if [[ -n "$NAS_RUN_DIR" ]]; then
+    echo "       已落盘：${NAS_RUN_DIR}（Scanner 下一轮入库，run_id=$(basename "$NAS_RUN_DIR")）"
 fi

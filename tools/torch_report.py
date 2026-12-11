@@ -42,13 +42,17 @@ import nsys_report as nr  # noqa: E402
 
 MEMCPY_KINDS = {v: k for k, v in nr.MEMCPY_KIND.items()}
 CLOCK_SKEW_WARN_MS = 1000.0
+# 与 nsys 导出的 ENUM_CUDA_MEM_KIND 取值一致；torch 的 memcpy 名字形如 "Memcpy HtoD (Pageable -> Device)"
+MEM_KINDS = {"pageable": 0, "pinned": 1, "device": 2, "array": 3, "managed": 4, "unknown": 7}
+MEM_KIND_RE = re.compile(r"\((\w+)\s*->\s*(\w+)\)")
 
 SCHEMA = f"""
 CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT);
 CREATE TABLE {nr.KERNEL_T} (start INTEGER, "end" INTEGER, deviceId INTEGER, streamId INTEGER,
     shortName INTEGER, demangledName INTEGER, globalPid INTEGER, correlationId INTEGER);
 CREATE TABLE {nr.MEMCPY_T} (start INTEGER, "end" INTEGER, deviceId INTEGER, streamId INTEGER,
-    copyKind INTEGER, bytes INTEGER);
+    copyKind INTEGER, bytes INTEGER, srcKind INTEGER, dstKind INTEGER, correlationId INTEGER);
+CREATE TABLE ENUM_CUDA_MEM_KIND (id INTEGER PRIMARY KEY, name TEXT, label TEXT);
 CREATE TABLE {nr.MEMSET_T} (start INTEGER, "end" INTEGER, deviceId INTEGER, streamId INTEGER, bytes INTEGER);
 CREATE TABLE {nr.RUNTIME_T} (start INTEGER, "end" INTEGER, globalTid INTEGER, nameId INTEGER,
     correlationId INTEGER);
@@ -167,8 +171,11 @@ class Builder:
                                 self.sid(short_name(full)), self.sid(full), None, a.get("correlation")))
             elif cat == "gpu_memcpy":
                 kind = next((v for k, v in MEMCPY_KINDS.items() if k in e.get("name", "")), 0)
+                mk = MEM_KIND_RE.search(e.get("name", ""))
+                src_k, dst_k = ((MEM_KINDS.get(mk[1].lower(), 7), MEM_KINDS.get(mk[2].lower(), 7)) if mk
+                                else (None, None))
                 memcpy.append((s, t, a.get("device", e.get("pid")), a.get("stream", e.get("tid")),
-                               kind, a.get("bytes", 0)))
+                               kind, a.get("bytes", 0), src_k, dst_k, a.get("correlation")))
             elif cat == "gpu_memset":
                 memset.append((s, t, a.get("device", e.get("pid")), a.get("stream", e.get("tid")),
                                a.get("bytes", 0)))
@@ -200,7 +207,7 @@ class Builder:
 
         c = self.con
         c.executemany(f"INSERT INTO {nr.KERNEL_T} VALUES (?,?,?,?,?,?,?,?)", kernels)
-        c.executemany(f"INSERT INTO {nr.MEMCPY_T} VALUES (?,?,?,?,?,?)", memcpy)
+        c.executemany(f"INSERT INTO {nr.MEMCPY_T} VALUES (?,?,?,?,?,?,?,?,?)", memcpy)
         c.executemany(f"INSERT INTO {nr.MEMSET_T} VALUES (?,?,?,?,?)", memset)
         c.executemany(f"INSERT INTO {nr.RUNTIME_T} VALUES (?,?,?,?,?)", runtime)
         c.executemany(f"INSERT INTO {nr.NVTX_T} VALUES (?,?,?,?,?,?)", nvtx)
@@ -224,6 +231,8 @@ class Builder:
 
     def finish(self) -> None:
         self.con.executemany("INSERT INTO StringIds VALUES (?,?)", ((i, s) for s, i in self.strings.items()))
+        self.con.executemany("INSERT INTO ENUM_CUDA_MEM_KIND VALUES (?,?,?)",
+                             ((i, f"CUDA_MEMOPR_MEMORY_KIND_{k.upper()}", k) for k, i in MEM_KINDS.items()))
         for t in (nr.KERNEL_T, nr.MEMCPY_T, nr.MEMSET_T, nr.RUNTIME_T, nr.NVTX_T):
             self.con.execute(f"CREATE INDEX idx_{t}_start ON {t}(start)")
         self.con.commit()
@@ -281,11 +290,7 @@ def main() -> None:
         print(f"[convert] 复用 {sqlite_path}（trace 没变；--rebuild 强制重建）")
 
     nr.PROFILER = "torch profiler"
-    nr.PROFILE_CAVEAT = (
-        ["torch profiler 通过 CUPTI 逐个记录 kernel 和 CUDA API，CPU 侧耗时偏大；"
-         "开了 record_shapes / with_stack 时 CPU 开销更明显",
-         "torch profiler 一般只采 PROFILE_STEPS 个 step，样本少，单个 step 的抖动影响大"],
-        ["看占比、相对变化和时间线形状；吞吐、延迟的绝对值以不开 profile 的 bench 为准"])
+    nr.PROFILE_CAVEAT = nr.TORCH_CAVEAT
     nr.analyze(args, nr.Db(sqlite_path), sqlite_path, out_dir)
 
 
