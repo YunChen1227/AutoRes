@@ -36,9 +36,12 @@ vLLM connector 分类（factory.py 注册名）
 """
 from __future__ import annotations
 
-import json
+import os
 import re
-import shlex
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cmd_lex  # noqa: E402
 
 VLLM_KV_FLAG = "--kv-transfer-config"
 
@@ -107,15 +110,8 @@ VLLM_KVSHARE_FLAGS = frozenset({VLLM_KV_FLAG, "--kv-offloading-backend"})
 # 解析工具
 # ════════════════════════════════════════════════════════════════════════
 def _split(cmd: str) -> list[str]:
-    if not cmd:
-        return []
-    # 粘贴的多行命令：反斜杠续行（含末尾孤立的反斜杠）先抹平，否则 shlex 报错退回 split，
-    # 会把带引号的 JSON（--kv-transfer-config）切碎、把反斜杠当成参数值
-    cmd = re.sub(r"\\[ \t]*(\r?\n|$)", " ", cmd)
-    try:
-        return shlex.split(cmd)
-    except ValueError:
-        return cmd.split()
+    # 剥 nohup bash -c "..." 外壳、续行、重定向、环境变量前缀，见 cmd_lex
+    return cmd_lex.split_cmd(cmd)
 
 
 def _is_negative_number(tok: str) -> bool:
@@ -157,22 +153,28 @@ def _flags(cmd: str) -> dict:
 def _json_or_raw(raw):
     if raw is True or raw is None:
         return raw
-    try:
-        return json.loads(raw)
-    except (ValueError, TypeError):
-        return raw
+    obj = cmd_lex.loads_lenient(raw)
+    return raw if obj is None else obj
+
+
+_KV_KEY_RE = re.compile(r"""["']?(kv_connector|kv_role)["']?\s*[:=]\s*["']?([A-Za-z0-9_.]+)""")
 
 
 def vllm_kv_config(cmd: str) -> dict | None:
-    """取出 --kv-transfer-config 的 JSON 并解析；无该 flag 或非法 JSON 返回 None。"""
-    value = _flags(cmd).get(VLLM_KV_FLAG)
-    if value is None or value is True:
-        return None
-    try:
-        obj = json.loads(value)
-    except (ValueError, TypeError):
-        return None
-    return obj if isinstance(obj, dict) else None
+    """
+    取出 --kv-transfer-config 并解析；无该 flag 或解析不出返回 None。
+
+    兼容：标准 JSON / 带 \\" 转义 / 引号被 shell 吃掉的 {k:v} / Python 字面量；
+    vLLM 的点号写法 --kv-transfer-config.kv_role kv_producer；下划线写法 --kv_transfer_config。
+    """
+    cfg: dict = {}
+    for name, value in _iter_flags(_split(cmd)):
+        cmd_lex.merge_json_flag(cfg, name, VLLM_KV_FLAG, value)
+    raw_value = cfg.pop("_raw", None)
+    if not cfg and isinstance(raw_value, str):
+        # 实在解析不了时，至少把 connector / 角色抠出来，别让 PD 判定落空
+        cfg = {k: v for k, v in _KV_KEY_RE.findall(raw_value)}
+    return cfg or None
 
 
 def vllm_connectors(cfg: dict | None) -> list[dict]:

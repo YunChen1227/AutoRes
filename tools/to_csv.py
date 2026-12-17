@@ -37,7 +37,6 @@ import sys
 import csv
 import json
 import glob
-import shlex
 import argparse
 from datetime import datetime
 
@@ -211,6 +210,7 @@ def _dig(record, key):
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import cmd_lex  # noqa: E402  (剥 bash -c 外壳 / 宽松 JSON，三张解析表共用)
 import param_map as pm  # noqa: E402
 import param_map_pd as pm_pd  # noqa: E402  (PD 分离解析表，与网页上传同源)
 import param_map_kvshare as kvs  # noqa: E402  (跨实例共享 KV 池解析表)
@@ -297,6 +297,9 @@ def _coerce(kind, raw):
 # 解释器/启动噪声 flag，不算业务参数
 NOISE_FLAGS = {"-m", "-c", "-u"}
 
+VLLM_SPEC_FLAG = "--speculative-config"
+_merge_json_flag = cmd_lex.merge_json_flag
+
 
 def extract_launch_params(framework, launch_cmd, model_cfg=None, gpu_type=None):
     """
@@ -323,18 +326,18 @@ def extract_launch_params(framework, launch_cmd, model_cfg=None, gpu_type=None):
     if not launch_cmd:
         return params, extra
 
-    try:
-        tokens = shlex.split(launch_cmd)
-    except ValueError:
-        # 命令里有不成对引号等，退化为空格切分
-        tokens = launch_cmd.split()
+    # 剥 nohup bash -c "..." 外壳、续行、重定向、环境变量前缀；引号不成对时退化为空格切分
+    tokens = cmd_lex.split_cmd(launch_cmd)
 
     flag_to_key = pm.flags_for(pm_fw)
     unrecognized = []
     raw = {}  # key -> 原始取值
+    spec_cfg = {}  # vllm --speculative-config 解析后的 dict
 
     for name, value in _iter_flag_tokens(tokens):
         if name in NOISE_FLAGS:
+            continue
+        if pm_fw == "vllm" and _merge_json_flag(spec_cfg, name, VLLM_SPEC_FLAG, value):
             continue
         key = _resolve_flag(name, flag_to_key)
         if key is None:
@@ -345,6 +348,17 @@ def extract_launch_params(framework, launch_cmd, model_cfg=None, gpu_type=None):
     for key, value in raw.items():
         pair = pm.PARAM_BY_KEY[key]
         params[key] = _coerce(pair["kind"], value)
+
+    # vLLM 投机解码收在一个 JSON 里：method → spec_algorithm，
+    # num_speculative_tokens → spec_num_steps / spec_num_draft_tokens（见 param_map.py note）
+    if spec_cfg:
+        extra["speculative_config"] = spec_cfg
+        if spec_cfg.get("method") not in (None, ""):
+            params["spec_algorithm"] = str(spec_cfg["method"])
+        n_spec = _coerce(pm.K_INT, spec_cfg.get("num_speculative_tokens"))
+        if isinstance(n_spec, int) and not isinstance(n_spec, bool):
+            params["spec_num_steps"] = n_spec
+            params["spec_num_draft_tokens"] = n_spec
 
     # ── 语义归一（详见 param_map.py 各条 note）────────────────────────
     # EP：sglang 是并行宽度、vllm 是布尔开关，必须归一后才能比较
@@ -385,7 +399,8 @@ def extract_launch_params(framework, launch_cmd, model_cfg=None, gpu_type=None):
         if kv_share.get("local_offload") and "hicache" not in params:
             params["hicache"] = True
     kvs_flags = kvs.kvshare_flag_names(pm_fw)
-    unrecognized = [u for u in unrecognized if u.split(" ", 1)[0] not in kvs_flags]
+    unrecognized = [u for u in unrecognized
+                    if not _is_kv_flag(u.split(" ", 1)[0], kvs_flags)]
 
     if unrecognized:
         extra["unrecognized"] = unrecognized
@@ -421,6 +436,12 @@ def extract_launch_params(framework, launch_cmd, model_cfg=None, gpu_type=None):
 #     同源复用 param_map_pd + gpu_count，保证脚本落盘的 pd 块与网页上传/入库一致。
 # ============================================================================
 
+def _is_kv_flag(name, flags):
+    """--kv_transfer_config / --kv-transfer-config.kv_role 这类 vllm 写法也算已解析。"""
+    norm = "--" + name[2:].replace("_", "-") if name.startswith("--") else name
+    return name in flags or norm in flags or norm.split(".", 1)[0] in flags
+
+
 def _pd_flag_names():
     """PD 专属 flag 名集合（从 unrecognized 里剔除，避免误报"未识别"）。"""
     return set(pm_pd.SGL_PD_FLAGS) | {pm_pd.VLLM_KV_FLAG}
@@ -442,7 +463,7 @@ def extract_role(framework, cmd, model_cfg=None, gpu_type=None):
     unrecognized = []
     for item in extra.pop("unrecognized", []):
         first = item.split(" ", 1)[0]
-        if first in pd_flags:
+        if _is_kv_flag(first, pd_flags):
             continue
         unrecognized.append(item)
 
@@ -532,10 +553,7 @@ def parse_bench_cmd_input_len(bench_cmd):
     """从 --bench-cmd 提取 --random-input-len（vllm 用，JSON 里没有）。返回 int 或 None。"""
     if not bench_cmd:
         return None
-    try:
-        tokens = shlex.split(bench_cmd)
-    except ValueError:
-        tokens = bench_cmd.split()
+    tokens = cmd_lex.split_cmd(bench_cmd)
     # 注意：这里解析的是 bench 命令而非 launch 命令，与 param_map 配对表无关，
     # 因此直接复用 token 遍历，不走 flag_to_key 解析。
     for name, value in _iter_flag_tokens(tokens):

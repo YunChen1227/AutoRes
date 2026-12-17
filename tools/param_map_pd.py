@@ -38,11 +38,10 @@ PD 分离部署（Prefill-Decode Disaggregation）启动参数解析表。
 from __future__ import annotations
 
 import os
-import re
-import shlex
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cmd_lex  # noqa: E402
 import param_map_kvshare as kvs  # noqa: E402
 
 # ── 默认值种类（与 param_map.py 对齐）─────────────────────────────────────
@@ -128,15 +127,8 @@ _MULTI_VALUE_EXTRA = ("prefill_urls", "decode_urls", "worker_urls")
 # 解析工具（stdlib only，供 to_csv / launch_params / scanner 复用）
 # ════════════════════════════════════════════════════════════════════════
 def _split(cmd: str) -> list[str]:
-    if not cmd:
-        return []
-    # 粘贴的多行命令：反斜杠续行（含末尾孤立的反斜杠）先抹平，否则 shlex 报错退回 split，
-    # 会把带引号的 JSON（--kv-transfer-config）切碎、把反斜杠当成参数值
-    cmd = re.sub(r"\\[ \t]*(\r?\n|$)", " ", cmd)
-    try:
-        return shlex.split(cmd)
-    except ValueError:
-        return cmd.split()
+    # 剥 nohup bash -c "..." 外壳、续行、重定向、环境变量前缀，见 cmd_lex
+    return cmd_lex.split_cmd(cmd)
 
 
 def _iter_flags(tokens):
