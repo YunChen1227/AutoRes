@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>压测启动 - 性能测试报告助手</title>
+<style>
+  :root {
+    --bg: #f5f6f8; --panel: #ffffff; --border: #e3e5e9; --border-strong: #d0d4da;
+    --text: #1f2328; --muted: #6b7280; --accent: #1f4e78; --accent-soft: #eaf1f8;
+    --err: #b42318; --err-bg: #fdecea; --ok: #0a7c42; --ok-bg: #e9f7ef;
+    --warn: #9a6700; --warn-bg: #fff8c5; --code-bg: #0f1720; --code-text: #d6dde6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--text); min-height: 100vh;
+  }
+  header {
+    padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+    font-weight: 600; display: flex; align-items: center; gap: 10px;
+    position: sticky; top: 0; z-index: 20;
+  }
+  header .dot { width: 9px; height: 9px; border-radius: 50%; background: #2ea043; }
+  header .spacer { flex: 1; }
+  header a {
+    font-weight: 500; font-size: 14px; color: var(--accent); text-decoration: none;
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 14px;
+  }
+  header a:hover { background: var(--bg); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+  main {
+    max-width: 1320px; margin: 0 auto; padding: 20px 20px 48px;
+    display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: 18px; align-items: start;
+  }
+  .toolbar {
+    grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    font-size: 13px; color: var(--muted);
+  }
+  .toolbar .script { color: var(--text); }
+  .toolbar .spacer { flex: 1; }
+  .switch { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 18px 20px; margin-bottom: 14px;
+  }
+  .card-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 4px; }
+  .card h3 { margin: 0; font-size: 15px; color: var(--accent); }
+  .card .desc { color: var(--muted); font-size: 12.5px; margin-bottom: 14px; line-height: 1.6; }
+  .card .count { font-size: 12px; color: var(--accent); background: var(--accent-soft);
+    border-radius: 999px; padding: 1px 8px; display: none; }
+  .card .count.on { display: inline-block; }
+
+  .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 14px; }
+  .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .field.wide { grid-column: 1 / -1; }
+  .field.hidden, .field.adv-hidden { display: none; }
+  .field .lab { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; }
+  .field .var { font-size: 11px; color: #9aa1ab; font-weight: 400; margin-left: auto;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .field .mark { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); display: none; }
+  .field .reset {
+    display: none; border: none; background: none; color: var(--accent); cursor: pointer;
+    font-size: 12px; padding: 0 2px;
+  }
+  .field.changed .mark, .field.changed .reset { display: inline-block; }
+  .field.changed input, .field.changed textarea, .field.changed select { border-color: #9db8d3; background: #fbfdff; }
+  .field .help { font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .field .help .n { color: var(--accent); }
+
+  input[type="text"], input[type="number"], input[type="password"], select, textarea {
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+    font: inherit; font-size: 13.5px; background: #fff; width: 100%; color: var(--text);
+  }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  textarea { min-height: 70px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.5; }
+
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #fff; width: 100%; }
+  .seg button {
+    flex: 1; border: none; background: none; padding: 8px 8px; font: inherit; font-size: 13px;
+    color: var(--muted); cursor: pointer; white-space: nowrap;
+  }
+  .seg button + button { border-left: 1px solid var(--border); }
+  .seg button.on { background: var(--accent); color: #fff; }
+  .field.changed .seg { border-color: #9db8d3; }
+
+  .adv-toggle { margin-left: auto; font-size: 12px; color: var(--accent); background: none; border: none; cursor: pointer; padding: 0; }
+
+  aside { position: sticky; top: 72px; }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+  .stat { background: var(--bg); border-radius: 10px; padding: 10px 12px; }
+  .stat .v { font-size: 20px; font-weight: 600; color: var(--accent); }
+  .stat .k { font-size: 12px; color: var(--muted); }
+  .cmd-wrap { position: relative; }
+  pre.cmd {
+    margin: 0; background: var(--code-bg); color: var(--code-text); border-radius: 10px;
+    padding: 12px 14px; font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-all;
+    max-height: 240px; overflow: auto;
+  }
+  pre.cmd .flag { color: #7cc4ff; }
+  pre.cmd .dim { color: #7b8794; }
+  .copy {
+    position: absolute; top: 8px; right: 8px; border: 1px solid #2c3a48; background: #1a2532;
+    color: #c4ced9; border-radius: 6px; font-size: 12px; padding: 3px 8px; cursor: pointer;
+  }
+  .copy:hover { background: #243244; }
+  .note { font-size: 12px; color: var(--muted); margin: 8px 0 12px; line-height: 1.5; }
+
+  button.primary, button.ghost, button.danger {
+    border-radius: 8px; padding: 9px 16px; font: inherit; font-size: 14px; cursor: pointer;
+  }
+  button.primary { background: var(--accent); color: #fff; border: 1px solid var(--accent); }
+  button.primary:hover { opacity: 0.92; }
+  button.ghost { background: #fff; border: 1px solid var(--border); color: var(--text); }
+  button.ghost:hover { background: var(--bg); }
+  button.danger { background: #fff; border: 1px solid #f0c2bd; color: var(--err); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.sm { padding: 4px 10px; font-size: 12.5px; }
+  .actions { display: flex; gap: 10px; }
+  .actions .primary { flex: 1; }
+
+  .msg { padding: 9px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 12px; display: none; line-height: 1.5; }
+  .msg.ok { display: block; background: var(--ok-bg); color: var(--ok); }
+  .msg.err { display: block; background: var(--err-bg); color: var(--err); }
+  .msg.warn { display: block; background: var(--warn-bg); color: var(--warn); }
+
+  .jobs { display: flex; flex-direction: column; gap: 8px; max-height: 420px; overflow: auto; }
+  .job { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 12.5px; }
+  .job .top { display: flex; align-items: center; gap: 8px; }
+  .job .id { font-weight: 600; font-size: 12.5px; }
+  .job .meta { color: var(--muted); margin: 4px 0 8px; line-height: 1.5; word-break: break-all; }
+  .job .ops { display: flex; gap: 6px; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; margin-left: auto; }
+  .badge.running { background: var(--accent-soft); color: var(--accent); }
+  .badge.exited { background: var(--ok-bg); color: var(--ok); }
+  .badge.failed, .badge.stopped { background: var(--err-bg); color: var(--err); }
+  .pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: pulse 1.4s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.25; } }
+  .empty { color: var(--muted); font-size: 13px; padding: 6px 0; }
+
+  .drawer-mask { position: fixed; inset: 0; background: rgba(15, 23, 32, 0.35); z-index: 40; display: none; }
+  .drawer {
+    position: fixed; top: 0; right: 0; bottom: 0; width: min(900px, 92vw); background: var(--code-bg);
+    z-index: 41; display: none; flex-direction: column; box-shadow: -8px 0 30px rgba(0,0,0,0.25);
+  }
+  .drawer.open, .drawer-mask.open { display: flex; }
+  .drawer .bar {
+    display: flex; align-items: center; gap: 10px; padding: 12px 16px; color: #e6edf3;
+    border-bottom: 1px solid #22303e; font-size: 13px;
+  }
+  .drawer .bar .sub { color: #7b8794; font-size: 12px; }
+  .drawer .bar .spacer { flex: 1; }
+  .drawer .bar button { background: #1a2532; border: 1px solid #2c3a48; color: #c4ced9; }
+  .drawer pre {
+    flex: 1; margin: 0; padding: 14px 16px; overflow: auto; color: var(--code-text);
+    font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-all;
+  }
+
+  .toast {
+    position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); background: #1f2328; color: #fff;
+    padding: 9px 16px; border-radius: 8px; font-size: 13px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 60;
+  }
+  .toast.on { opacity: 1; }
+
+  @media (max-width: 1100px) {
+    main { grid-template-columns: 1fr; }
+    aside { position: static; }
+  }
+  @media (max-width: 720px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+  <header>
+    <span class="dot"></span>压测启动
+    <span class="spacer"></span>
+    <a href="/runs">记录管理</a>
+    <a href="/upload">上传测试结果</a>
+    <a href="/">← 返回对比助手</a>
+  </header>
+
+  <main>
+    <div class="toolbar">
+      <span>脚本 <span class="mono script" id="script-name">-</span></span>
+      <span id="draft-note"></span>
+      <span class="spacer"></span>
+      <label class="switch"><input type="checkbox" id="show-adv">显示全部高级参数</label>
+    </div>
+
+    <section id="form"></section>
+
+    <aside>
+      <div class="card">
+        <div class="card-head"><h3>启动</h3></div>
+        <div class="desc">只有与脚本默认值不同的项会作为参数传入；不传的沿用脚本配置区。</div>
+        <div class="stats">
+          <div class="stat"><div class="v" id="st-rounds">-</div><div class="k">压测轮次</div></div>
+          <div class="stat"><div class="v" id="st-changed">0</div><div class="k">覆盖参数</div></div>
+        </div>
+        <div id="preview-msg" class="msg"></div>
+        <div class="cmd-wrap">
+          <pre class="cmd mono" id="cmd">加载中…</pre>
+          <button type="button" class="copy" id="copy">复制</button>
+        </div>
+        <div class="note" id="cmd-note">在压测机的 <span class="mono">tools/</span> 目录下执行；或直接点下方按钮在本服务所在机器上后台启动。</div>
+        <div id="launch-msg" class="msg"></div>
+        <div class="actions">
+          <button type="button" class="primary" id="launch">nohup 启动压测</button>
+          <button type="button" class="ghost" id="reset-all">恢复默认</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h3>任务</h3></div>
+        <div class="jobs" id="jobs"><div class="empty">加载中…</div></div>
+      </div>
+    </aside>
+  </main>
+
+  <div class="drawer-mask" id="mask"></div>
+  <div class="drawer" id="drawer">
+    <div class="bar">
+      <span class="mono" id="log-title">-</span>
+      <span class="sub" id="log-sub"></span>
+      <span class="spacer"></span>
+      <label class="switch sub"><input type="checkbox" id="log-follow" checked>跟随末尾</label>
+      <button type="button" class="sm" id="log-close">关闭</button>
+    </div>
+    <pre class="mono" id="log-body"></pre>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  const DRAFT_KEY = "autores.bench.draft";
+  const formEl = document.getElementById("form");
+  const cmdEl = document.getElementById("cmd");
+  const previewMsg = document.getElementById("preview-msg");
+  const launchMsg = document.getElementById("launch-msg");
+  const launchBtn = document.getElementById("launch");
+  const jobsEl = document.getElementById("jobs");
+  const showAdv = document.getElementById("show-adv");
+
+  let schema = null;
+  let defaults = {};
+  let values = {};
+  const inputs = {};     // var -> {wrap, get(), set(v)}
+  const groupAdv = {};   // group id -> bool（该组是否展开高级项）
+  let lastCommand = "";
+  let lastPreviewError = null;
+  let canLaunch = false;
+
+  function $(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = text;
+    return el;
+  }
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function showMsg(el, text, kind) {
+    el.className = "msg" + (text ? " " + (kind || "err") : "");
+    el.textContent = text || "";
+  }
+  function toast(text) {
+    const t = document.getElementById("toast");
+    t.textContent = text; t.classList.add("on");
+    clearTimeout(toast._t); toast._t = setTimeout(function () { t.classList.remove("on"); }, 1800);
+  }
+  function api(url, opts) {
+    return fetch(url, opts).then(function (r) {
+      return r.json().then(function (d) { return { ok: r.ok, status: r.status, d: d }; });
+    });
+  }
+  function norm(f, v) {
+    v = v == null ? "" : String(v);
+    if (f.type === "list") return v.replace(/,/g, " ").split(/\s+/).filter(Boolean).join(" ");
+    if (f.var === "INPUT_LEN_MAP") {
+      return v.split(/[;\n]/).map(function (s) { return s.trim().replace(/,/g, " ").split(/\s+/).join(" "); })
+        .filter(Boolean).join(";");
+    }
+    return v.trim();
+  }
+  function isChanged(f) { return norm(f, values[f.var]) !== norm(f, defaults[f.var]); }
+
+  // ── 渲染表单 ──
+  function buildField(f) {
+    const wrap = $("div", "field" + (f.wide ? " wide" : ""));
+    const lab = $("div", "lab");
+    lab.appendChild($("span", "mark"));
+    lab.appendChild($("span", null, f.label));
+    const reset = $("button", "reset", "↺");
+    reset.type = "button"; reset.title = "恢复默认值";
+    reset.addEventListener("click", function () { setValue(f.var, defaults[f.var]); onChange(); });
+    lab.appendChild(reset);
+    lab.appendChild($("span", "var mono", f.flag));
+    wrap.appendChild(lab);
+
+    let ctl;
+    const ent = { wrap: wrap, field: f };
+    if (f.type === "select" && f.options.length <= 3) {
+      ctl = $("div", "seg");
+      f.options.forEach(function (o) {
+        const b = $("button", null, (f.option_labels && f.option_labels[o]) || o || "空");
+        b.type = "button"; b.dataset.v = o;
+        b.addEventListener("click", function () { values[f.var] = o; ent.set(o); onChange(); });
+        ctl.appendChild(b);
+      });
+      ent.set = function (v) {
+        Array.prototype.forEach.call(ctl.children, function (b) { b.classList.toggle("on", b.dataset.v === v); });
+      };
+    } else if (f.type === "select") {
+      ctl = $("select");
+      f.options.forEach(function (o) {
+        const op = $("option", null, (f.option_labels && f.option_labels[o]) || o);
+        op.value = o; ctl.appendChild(op);
+      });
+      ctl.addEventListener("change", function () { values[f.var] = ctl.value; onChange(); });
+      ent.set = function (v) { ctl.value = v; };
+    } else {
+      ctl = f.type === "textarea" ? $("textarea") : $("input");
+      if (f.type !== "textarea") {
+        ctl.type = f.secret ? "password" : "text";
+        if (f.type === "number") ctl.inputMode = "numeric";
+        ctl.autocomplete = "off"; ctl.spellcheck = false;
+      }
+      if (f.type === "list" || f.type === "textarea") ctl.classList.add("mono");
+      if (f.placeholder) ctl.placeholder = f.placeholder;
+      else if (f.type === "list") ctl.placeholder = "空格或逗号分隔";
+      ctl.addEventListener("input", function () { values[f.var] = ctl.value; onChange(); });
+      if (f.secret) {
+        ctl.addEventListener("focus", function () { ctl.type = "text"; });
+        ctl.addEventListener("blur", function () { ctl.type = "password"; });
+      }
+      ent.set = function (v) { ctl.value = v == null ? "" : v; };
+    }
+    wrap.appendChild(ctl);
+
+    const help = $("div", "help");
+    wrap.appendChild(help);
+    ent.help = help;
+    ent.renderHelp = function () {
+      let h = f.help ? esc(f.help) : "";
+      if (f.type === "list") {
+        const n = norm(f, values[f.var]).split(" ").filter(Boolean).length;
+        h = '<span class="n">' + n + ' 项</span>' + (h ? " · " + h : "");
+      }
+      const d = defaults[f.var];
+      if (isChanged(f) && !f.secret && f.type !== "textarea") {
+        h += (h ? " · " : "") + "默认：" + (d === "" ? "空" : '<span class="mono">' + esc(d) + "</span>");
+      }
+      help.innerHTML = h;
+      help.style.display = h ? "" : "none";
+    };
+    inputs[f.var] = ent;
+    return wrap;
+  }
+
+  function render() {
+    formEl.innerHTML = "";
+    schema.groups.forEach(function (g) {
+      const fields = schema.fields.filter(function (f) { return f.group === g.id; });
+      const card = $("div", "card");
+      const head = $("div", "card-head");
+      head.appendChild($("h3", null, g.title));
+      const cnt = $("span", "count"); cnt.id = "cnt-" + g.id;
+      head.appendChild(cnt);
+      if (fields.some(function (f) { return f.advanced; })) {
+        const t = $("button", "adv-toggle", "更多参数 ▾");
+        t.type = "button";
+        t.addEventListener("click", function () {
+          groupAdv[g.id] = !groupAdv[g.id];
+          t.textContent = groupAdv[g.id] ? "收起 ▴" : "更多参数 ▾";
+          refreshVisibility();
+        });
+        head.appendChild(t);
+      }
+      card.appendChild(head);
+      card.appendChild($("div", "desc", g.desc));
+      const grid = $("div", "grid");
+      fields.forEach(function (f) { grid.appendChild(buildField(f)); });
+      card.appendChild(grid);
+      formEl.appendChild(card);
+    });
+  }
+
+  function setValue(v, val) { values[v] = val; inputs[v].set(val); }
+
+  function refreshVisibility() {
+    schema.fields.forEach(function (f) {
+      const ent = inputs[f.var];
+      let show = true;
+      if (f.show) {
+        Object.keys(f.show).forEach(function (k) {
+          if (f.show[k].indexOf(values[k]) < 0) show = false;
+        });
+      }
+      ent.wrap.classList.toggle("hidden", !show);
+      // 改过的高级项始终露出，避免「改了但看不见」
+      const adv = !!f.advanced && !showAdv.checked && !groupAdv[f.group] && !isChanged(f);
+      ent.wrap.classList.toggle("adv-hidden", adv);
+    });
+  }
+
+  function refreshMarks() {
+    const perGroup = {};
+    schema.fields.forEach(function (f) {
+      const c = isChanged(f);
+      inputs[f.var].wrap.classList.toggle("changed", c);
+      inputs[f.var].renderHelp();
+      if (c) perGroup[f.group] = (perGroup[f.group] || 0) + 1;
+    });
+    schema.groups.forEach(function (g) {
+      const el = document.getElementById("cnt-" + g.id);
+      const n = perGroup[g.id] || 0;
+      el.textContent = "已改 " + n;
+      el.classList.toggle("on", n > 0);
+    });
+  }
+
+  // ── 预览 ──
+  function highlight(cmd) {
+    return esc(cmd)
+      .replace(/(^|\s)(--[a-z0-9-]+)/g, '$1<span class="flag">$2</span>')
+      .replace(/(\s&gt;\s.*)$/, '<span class="dim">$1</span>');
+  }
+  let previewTimer = null;
+  function schedulePreview() {
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(doPreview, 200);
+  }
+  function doPreview() {
+    api("/api/bench/preview", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ values: values }),
+    }).then(function (res) {
+      const d = res.d;
+      lastCommand = d.command || "";
+      lastPreviewError = d.error;
+      cmdEl.innerHTML = highlight(lastCommand).replace(/ (<span class="flag">--)/g, " \\\n  $1");
+      document.getElementById("st-rounds").textContent = d.rounds;
+      document.getElementById("st-changed").textContent = (d.changed || []).length;
+      showMsg(previewMsg, d.error || "", "err");
+      launchBtn.disabled = !!d.error || !canLaunch;
+    }).catch(function (e) { showMsg(previewMsg, "预览失败：" + e, "err"); });
+  }
+
+  function onChange() {
+    refreshVisibility();
+    refreshMarks();
+    schedulePreview();
+    saveDraft();
+  }
+
+  // ── 草稿 ──
+  function saveDraft() {
+    const diff = {};
+    schema.fields.forEach(function (f) {
+      if (isChanged(f) && !f.secret) diff[f.var] = values[f.var];
+    });
+    try { localStorage.setItem(DRAFT_KEY, JSON.stringify(diff)); } catch (e) { /* ignore */ }
+    const n = Object.keys(diff).length;
+    document.getElementById("draft-note").textContent = n ? "· 草稿已自动保存" : "";
+  }
+  function loadDraft() {
+    try { return JSON.parse(localStorage.getItem(DRAFT_KEY) || "{}"); } catch (e) { return {}; }
+  }
+  function applyValues(src) {
+    schema.fields.forEach(function (f) {
+      setValue(f.var, Object.prototype.hasOwnProperty.call(src, f.var) ? src[f.var] : defaults[f.var]);
+    });
+    onChange();
+  }
+
+  // ── 复制 ──
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text);
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); } finally { document.body.removeChild(ta); }
+    return Promise.resolve();
+  }
+  document.getElementById("copy").addEventListener("click", function () {
+    copyText(lastCommand).then(function () { toast("命令已复制"); });
+  });
+
+  document.getElementById("reset-all").addEventListener("click", function () {
+    if (!confirm("清空所有修改，恢复为脚本默认值？")) return;
+    applyValues({});
+    toast("已恢复默认值");
+  });
+  showAdv.addEventListener("change", refreshVisibility);
+
+  // ── 启动 ──
+  function launch(force) {
+    launchBtn.disabled = true;
+    showMsg(launchMsg, "");
+    api("/api/bench/launch", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ values: values, force: !!force }),
+    }).then(function (res) {
+      launchBtn.disabled = !!lastPreviewError || !canLaunch;
+      if (res.status === 409 && res.d.busy) {
+        if (confirm(res.d.error + "\n\n仍要启动？")) launch(true);
+        return;
+      }
+      if (!res.ok) { showMsg(launchMsg, res.d.error || "启动失败", "err"); return; }
+      showMsg(launchMsg, "已启动 " + res.d.id + "（PID " + res.d.pid + "）", "ok");
+      loadJobs();
+      openLog(res.d);
+    }).catch(function (e) {
+      launchBtn.disabled = false;
+      showMsg(launchMsg, "启动失败：" + e, "err");
+    });
+  }
+  launchBtn.addEventListener("click", function () { launch(false); });
+
+  // ── 任务列表 ──
+  function statusOf(j) {
+    if (j.status === "running") return ["running", "运行中"];
+    if (j.status === "stopped") return ["stopped", "已停止"];
+    if (j.returncode != null && j.returncode !== 0) return ["failed", "失败 rc=" + j.returncode];
+    return ["exited", "已结束"];
+  }
+  function renderJobs(jobs) {
+    if (!jobs.length) { jobsEl.innerHTML = '<div class="empty">暂无任务</div>'; return; }
+    jobsEl.innerHTML = "";
+    jobs.forEach(function (j) {
+      const st = statusOf(j);
+      const s = j.summary || {};
+      const el = $("div", "job");
+      el.innerHTML =
+        '<div class="top">' + (j.status === "running" ? '<span class="pulse"></span>' : "") +
+        '<span class="id mono">' + esc(j.id) + '</span>' +
+        '<span class="badge ' + st[0] + '">' + esc(st[1]) + '</span></div>' +
+        '<div class="meta">' + esc(s.model || "") + " · " + esc(s.server) + "/" + esc(s.bench) +
+        " · " + esc(s.endpoint || "") + "<br>" + esc(s.rounds) + " 轮 · " +
+        '<span class="mono">' + esc(s.log_subdir || "") + "</span> · PID " + esc(j.pid) + "</div>" +
+        '<div class="ops"></div>';
+      const ops = el.querySelector(".ops");
+      const bLog = $("button", "ghost sm", "日志"); bLog.type = "button";
+      bLog.addEventListener("click", function () { openLog(j); });
+      ops.appendChild(bLog);
+      const bReuse = $("button", "ghost sm", "复用参数"); bReuse.type = "button";
+      bReuse.addEventListener("click", function () {
+        applyValues(j.values || {});
+        window.scrollTo({ top: 0, behavior: "smooth" });
+        toast("已载入 " + j.id + " 的参数");
+      });
+      ops.appendChild(bReuse);
+      if (j.status === "running") {
+        const bStop = $("button", "danger sm", "停止"); bStop.type = "button";
+        bStop.addEventListener("click", function () { stopJob(j); });
+        ops.appendChild(bStop);
+      }
+      jobsEl.appendChild(el);
+    });
+  }
+  function loadJobs() {
+    return api("/api/bench/jobs").then(function (res) {
+      if (res.ok) renderJobs(res.d.jobs || []);
+    }).catch(function () { /* 下次轮询重试 */ });
+  }
+  function stopJob(j) {
+    if (!confirm("停止任务 " + j.id + "？会向整个进程组发 SIGTERM（含正在跑的 bench）。")) return;
+    api("/api/bench/jobs/" + encodeURIComponent(j.id) + "/stop", { method: "POST" }).then(function (res) {
+      if (!res.ok) { toast(res.d.error || "停止失败"); return; }
+      toast("已停止 " + j.id);
+      loadJobs();
+    });
+  }
+
+  // ── 日志抽屉 ──
+  const drawer = document.getElementById("drawer");
+  const mask = document.getElementById("mask");
+  const logBody = document.getElementById("log-body");
+  const logFollow = document.getElementById("log-follow");
+  let logJob = null;
+  let logTimer = null;
+  function openLog(j) {
+    logJob = j;
+    document.getElementById("log-title").textContent = j.id;
+    document.getElementById("log-sub").textContent = j.log_path || "";
+    logBody.textContent = "加载中…";
+    drawer.classList.add("open"); mask.classList.add("open");
+    pollLog();
+  }
+  function closeLog() {
+    drawer.classList.remove("open"); mask.classList.remove("open");
+    logJob = null; clearTimeout(logTimer);
+  }
+  function pollLog() {
+    clearTimeout(logTimer);
+    if (!logJob) return;
+    const id = logJob.id;
+    api("/api/bench/jobs/" + encodeURIComponent(id) + "/log").then(function (res) {
+      if (!logJob || logJob.id !== id) return;
+      if (!res.ok) { logBody.textContent = res.d.error || "读取失败"; return; }
+      logBody.textContent = res.d.text || "（日志为空）";
+      if (logFollow.checked) logBody.scrollTop = logBody.scrollHeight;
+      document.getElementById("log-sub").textContent =
+        (logJob.log_path || "") + " · " + (res.d.status === "running" ? "运行中，刷新于 " + res.d.updated_at : "已结束");
+      if (res.d.status === "running") logTimer = setTimeout(pollLog, 2000);
+    }).catch(function () { logTimer = setTimeout(pollLog, 4000); });
+  }
+  document.getElementById("log-close").addEventListener("click", closeLog);
+  mask.addEventListener("click", closeLog);
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeLog(); });
+
+  // ── 初始化 ──
+  api("/api/bench/schema").then(function (res) {
+    if (!res.ok) { formEl.innerHTML = '<div class="card"><div class="msg err">' + esc(res.d.error || "加载失败") + "</div></div>"; return; }
+    schema = res.d;
+    defaults = schema.defaults;
+    canLaunch = !!schema.can_launch;
+    document.getElementById("script-name").textContent = schema.script;
+    if (!canLaunch) {
+      document.getElementById("cmd-note").textContent =
+        "当前服务不在 Linux 上，无法直接启动；请复制命令到压测机的 tools/ 目录下执行。";
+    }
+    render();
+    const draft = loadDraft();
+    applyValues(draft);
+    if (Object.keys(draft).length) document.getElementById("draft-note").textContent = "· 已恢复上次草稿";
+  }).catch(function (e) {
+    formEl.innerHTML = '<div class="card"><div class="msg err">无法连接服务器：' + esc(e) + "</div></div>";
+  });
+  loadJobs();
+  setInterval(loadJobs, 5000);
+})();
+</script>
+</body>
+</html>

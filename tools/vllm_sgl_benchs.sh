@@ -32,7 +32,7 @@ export TRANSFORMERS_OFFLINE=1
 #   · 抓不到的指标一律留空 / N/A，绝不阻断压测。
 # ============================================================================
 
-# ┌──────────────────────── 配置区（改这里，不再传参）────────────────────────┐
+# ┌──────────── 配置区（默认值；均可用命令行参数覆盖，见 --help）────────────┐
 SERVER_FRAMEWORK="vllm"     # 推理服务框架： sglang | vllm
 BENCH_FRAMEWORK="sglang"      # 压测工具框架： sglang | vllm
 
@@ -149,6 +149,88 @@ declare -A input_length_map=(
     [512]="8192 16384 32768 65536 81920 102400"
 )
 # └────────────────────────────────────────────────────────────────────────┘
+
+# ── 命令行传参（可选）：不传的项沿用上面配置区的默认值 ──
+#   用法：bash vllm_sgl_benchs.sh [--key value | --key=value] ...
+#   key 为配置区变量名的小写连字符形式（SERVER_HOST → --server-host）。
+#   传空串即显式清空：--api-key ""。
+#   数组项用空格或逗号分隔：--prefix-rates "0 0.5"、--concurrency 1,2,4。
+#   --input-lens     "8192 16384"            所有并发统一用这组输入长度
+#   --input-len-map  "1:8192 16384;64:8192"  按并发单独指定（优先于 --input-lens）
+_SCALAR_OPTS=(
+    SERVER_FRAMEWORK BENCH_FRAMEWORK DEPLOYMENT_MODE PREFILL_CMD DECODE_CMD
+    PREFILL_INSTANCES DECODE_INSTANCES ROUTER_CMD INSTANCES ENDPOINT_MODE SERVER_HOST
+    SERVER_PORT SERVER_URL API_KEY MODEL TOKENIZER OUTPUT_LEN FLUSH_CACHE WARMUP_REQUESTS
+    WARMUP_OUTPUT_LEN LOG_SUBDIR FILE_PREFIX RUN_TO_CSV NAS_DIR FRAMEWORK_VERSION GPU_TYPE
+    LAUNCH_CMD MODEL_PARAMS_B MODEL_WEIGHT_GB MODEL_DTYPE MODEL_CONFIG BENCH_CMD
+)
+_ARRAY_OPTS=(PREFIX_RATES INSTANCE_URLS CONCURRENCY INPUT_LENS INPUT_LEN_MAP)
+
+_usage() {
+    echo "用法: bash $(basename "${BASH_SOURCE[0]}") [--key value | --key=value] ..."
+    echo "不传的参数使用脚本配置区的默认值。可用 key："
+    local k
+    for k in "${_SCALAR_OPTS[@]}" "${_ARRAY_OPTS[@]}"; do
+        k="${k,,}"; printf '  --%s\n' "${k//_/-}"
+    done
+}
+
+_is_scalar_opt() {
+    local k
+    for k in "${_SCALAR_OPTS[@]}"; do [[ "$k" == "$1" ]] && return 0; done
+    return 1
+}
+
+_CLI_INPUT_LENS=""
+_CLI_INPUT_LEN_MAP=""
+while (( $# > 0 )); do
+    case "$1" in
+        -h|--help) _usage; exit 0 ;;
+        --*=*) _k="${1%%=*}"; _v="${1#*=}"; shift ;;
+        --*)
+            if (( $# < 2 )); then
+                echo "[ERR] 参数 $1 缺少取值" >&2; exit 1
+            fi
+            _k="$1"; _v="$2"; shift 2 ;;
+        *) echo "[ERR] 无法识别的参数: $1（--help 查看用法）" >&2; exit 1 ;;
+    esac
+    _k="${_k#--}"; _k="${_k//-/_}"; _k="${_k^^}"
+    case "$_k" in
+        PREFIX_RATES)  read -r -a PREFIX_RATES <<<"${_v//,/ }" ;;
+        INSTANCE_URLS) read -r -a INSTANCE_URLS <<<"${_v//,/ }" ;;
+        CONCURRENCY)   read -r -a max_concurrency <<<"${_v//,/ }" ;;
+        INPUT_LENS)    _CLI_INPUT_LENS="${_v//,/ }" ;;
+        INPUT_LEN_MAP) _CLI_INPUT_LEN_MAP="$_v" ;;
+        *)
+            if ! _is_scalar_opt "$_k"; then
+                echo "[ERR] 未知参数 --${_k,,}（--help 查看用法）" >&2; exit 1
+            fi
+            printf -v "$_k" '%s' "$_v" ;;
+    esac
+done
+
+# 输入长度覆盖：先按 --input-lens 给每个并发统一赋值，再用 --input-len-map 逐项覆盖
+if [[ -n "${_CLI_INPUT_LENS// /}" ]]; then
+    input_length_map=()
+    for _c in "${max_concurrency[@]}"; do input_length_map[$_c]="$_CLI_INPUT_LENS"; done
+fi
+if [[ -n "${_CLI_INPUT_LEN_MAP// /}" ]]; then
+    IFS=';' read -r -a _map_items <<<"$_CLI_INPUT_LEN_MAP"
+    for _item in "${_map_items[@]}"; do
+        [[ -z "${_item// /}" ]] && continue
+        if [[ "$_item" != *:* ]]; then
+            echo "[ERR] --input-len-map 每项格式为 并发:长度列表，当前=$_item" >&2; exit 1
+        fi
+        _c="${_item%%:*}"; _c="${_c// /}"
+        _lens="${_item#*:}"; _lens="${_lens//,/ }"
+        input_length_map[$_c]="$_lens"
+    done
+fi
+for _c in "${max_concurrency[@]}"; do
+    if [[ -z "${input_length_map[$_c]// /}" ]]; then
+        echo "[WARN] 并发 $_c 没有配置输入长度，该并发将被跳过（用 --input-lens / --input-len-map 补上）" >&2
+    fi
+done
 
 # ── 解析压测入口 & 鉴权（sglang/vllm bench 与 curl admin 共用）──
 if [[ "$ENDPOINT_MODE" != "host_port" && "$ENDPOINT_MODE" != "url" ]]; then
@@ -317,7 +399,14 @@ if (( WARMUP_REQUESTS > 0 )); then
 else
     echo "  WARMUP_REQUESTS  = 0  (不预热)"
 fi
+echo "  MODEL            = $MODEL"
+echo "  OUTPUT_LEN       = $OUTPUT_LEN"
 echo "  PREFIX_RATES     = ${PREFIX_RATES[*]}  (最外层循环；>0 时 sglang→GSP / vllm→random-prefix-len)"
+echo "  CONCURRENCY      = ${max_concurrency[*]}"
+for _c in "${max_concurrency[@]}"; do
+    echo "    并发 ${_c} → 输入长度: ${input_length_map[$_c]:-<无，跳过>}"
+done
+echo "  LOG_DIR          = $BASE_LOG_DIR"
 echo "  ⚠ 落盘请执行: to_csv.py --benchmark-kind text --framework $BENCH_FRAMEWORK ..."
 if [[ "$BENCH_WARMUP_FLAG_OK" == "0" ]]; then
     if [[ "$BENCH_FRAMEWORK" == "sglang" ]]; then

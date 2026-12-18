@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from autores.common.logging import get_logger
 from autores.db.client import DuplicateRunError
+from autores.server import bench_launch
 from autores.server import gpu_types as gpu_types_mod
 from autores.server import runs as runs_mod
 from autores.server.agent.loop import Agent
@@ -29,6 +30,7 @@ _UPLOAD_VLM_PAGE = os.path.join(_FRONTEND_DIR, "upload_vlm.html")
 _GPUS_PAGE = os.path.join(_FRONTEND_DIR, "gpus.html")
 _RUNS_PAGE = os.path.join(_FRONTEND_DIR, "runs.html")
 _PROFILES_PAGE = os.path.join(_FRONTEND_DIR, "profiles.html")
+_BENCH_PAGE = os.path.join(_FRONTEND_DIR, "bench.html")
 
 # 上传页 HTML 常改；禁止浏览器/CDN 缓存旧版（/upload 比 /upload/vlm 更早访问，容易 stale）。
 _HTML_NO_CACHE = {"Cache-Control": "no-cache, no-store, must-revalidate"}
@@ -484,6 +486,74 @@ def profile_trace(run_id: str, phase: str, request: Request):
     if not os.path.isfile(path):
         return JSONResponse({"error": f"该 profile 没有 {phase} 阶段的 trace.json"}, status_code=404)
     return FileResponse(path, media_type="application/json", filename=f"{run_id}_{phase}_trace.json")
+
+
+@router.get("/bench")
+def bench_page():
+    """压测启动子页面（表单改参数 → nohup 跑 tools/vllm_sgl_benchs.sh）。"""
+    return _html_page(_BENCH_PAGE)
+
+
+async def _json_body(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+@router.get("/api/bench/schema")
+def bench_schema():
+    """表单字段定义 + 脚本配置区当前默认值。"""
+    try:
+        return JSONResponse(bench_launch.schema())
+    except OSError as e:
+        return JSONResponse({"error": f"读取压测脚本失败：{e}"}, status_code=500)
+
+
+@router.post("/api/bench/preview")
+async def bench_preview(request: Request):
+    body = await _json_body(request)
+    return JSONResponse(bench_launch.preview(body.get("values") or {}))
+
+
+@router.post("/api/bench/launch")
+async def bench_launch_run(request: Request):
+    body = await _json_body(request)
+    try:
+        job = request.app.state.bench_jobs.launch(body.get("values") or {}, force=bool(body.get("force")))
+    except bench_launch.BenchBusyError as e:
+        return JSONResponse({"error": str(e), "busy": True}, status_code=409)
+    except bench_launch.BenchLaunchError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except Exception as e:  # noqa: BLE001
+        log.error("启动压测失败", extra={"fields": {"error": str(e)}})
+        return JSONResponse({"error": f"启动失败：{e}"}, status_code=500)
+    log.info("启动压测", extra={"fields": {"job": job["id"], "pid": job["pid"], "changed": job["changed"]}})
+    return JSONResponse(job)
+
+
+@router.get("/api/bench/jobs")
+def bench_jobs(request: Request):
+    return JSONResponse({"jobs": request.app.state.bench_jobs.list()})
+
+
+@router.get("/api/bench/jobs/{job_id}/log")
+def bench_job_log(job_id: str, request: Request):
+    try:
+        return JSONResponse(request.app.state.bench_jobs.log_tail(job_id))
+    except bench_launch.BenchLaunchError as e:
+        return JSONResponse({"error": str(e)}, status_code=404)
+
+
+@router.post("/api/bench/jobs/{job_id}/stop")
+def bench_job_stop(job_id: str, request: Request):
+    try:
+        job = request.app.state.bench_jobs.stop(job_id)
+    except bench_launch.BenchLaunchError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    log.info("停止压测", extra={"fields": {"job": job_id}})
+    return JSONResponse(job)
 
 
 @router.get("/api/download/{token}")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -12,6 +13,7 @@ from autores.config import get_config
 from autores.db import client as dbc
 from autores.server.agent.loop import Agent
 from autores.server.api import router
+from autores.server.bench_launch import JobStore
 from autores.server.mcp_server import build_mcp_server, build_mcp_transport_security
 from autores.server.profile.service import ProfileService
 from autores.server.reports_store import ReportStore
@@ -67,6 +69,7 @@ def create_app() -> FastAPI:
     app.state.agent = agent
     app.state.config = cfg
     app.state.profiles = profiles
+    app.state.bench_jobs = JobStore(os.path.dirname(os.path.abspath(cfg.database.path)))
 
     app.include_router(router)
     app.mount("/mcp", mcp_app)
