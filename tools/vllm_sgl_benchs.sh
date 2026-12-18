@@ -1,4 +1,6 @@
 #!/bin/bash
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
 # ============================================================================
 # 压测脚本：sglang / vllm 通用，额外尝试抓取
 #   1) KV cache hit rate（两框架强制对齐，跨框架可比，统一 0-100 百分比）
@@ -31,7 +33,7 @@
 # ============================================================================
 
 # ┌──────────────────────── 配置区（改这里，不再传参）────────────────────────┐
-SERVER_FRAMEWORK="sglang"     # 推理服务框架： sglang | vllm
+SERVER_FRAMEWORK="vllm"     # 推理服务框架： sglang | vllm
 BENCH_FRAMEWORK="sglang"      # 压测工具框架： sglang | vllm
 
 # ── 部署模式：colocated=单机/分布式；pd_disagg=PD 分离 ──
@@ -62,19 +64,19 @@ declare -a INSTANCE_URLS=()
 #   host_port —— 等价于 http://SERVER_HOST:SERVER_PORT（bench 传 --host/--port）
 #   url       —— 完整 base url（bench 传 --base-url；PD 填 router/proxy 地址）
 ENDPOINT_MODE="host_port"    # host_port | url
-SERVER_HOST="30.205.160.45"
-SERVER_PORT="18000"
+SERVER_HOST="11.225.64.141"
+SERVER_PORT="10000"
 SERVER_URL=""                # url 模式示例：https://gateway.example.com/v1/sglang
 
 # Token 认证（可选）：sglang/vllm bench 读 OPENAI_API_KEY → Authorization: Bearer …
 # 脚本会在压测 / flush / metrics 抓取前 export；留空表示无鉴权
 API_KEY=""
 
-MODEL="deepseek_v4"
-TOKENIZER="/mnt/pvc/pvc-sfe-platform-id10001749-vol633083-prd/llm_model/DeepSeek-V4-Flash-w8a8-mtp"
+MODEL="DeepSeek-V4.1-Flash-1214"
+TOKENIZER="/mnt/data/nas/DeepSeek-V4.1-Flash-1214"
 
 OUTPUT_LEN=1024
-FLUSH_CACHE=0                 # 1=每轮压测前清 server 缓存（会把 KV hit rate 压到冷启动）
+FLUSH_CACHE=1                 # 1=每轮压测前清 server 缓存（会把 KV hit rate 压到冷启动）
 
 # ── 预热请求数（两框架强制对齐，跨框架可比）──
 #   0 = 不预热。两个 bench 的原生 warmup 都显式关掉：vllm --num-warmups 原生默认就是 0，
@@ -97,22 +99,23 @@ WARMUP_OUTPUT_LEN=32          # 预热请求输出长度（对齐 sglang 原生 
 #   PREFIX_RATE>0 → vllm 用 random 数据集的 --random-prefix-len；
 #                   sglang random 数据集无前缀参数，改用 generated-shared-prefix
 #                   （--gsp-num-groups 1 单一全局前缀，逆向映射逼近 vllm，强行可比）。
-declare -a PREFIX_RATES=(0.0)
+declare -a PREFIX_RATES=(0.0 0.3 0.5 0.8)
 
-LOG_SUBDIR="logs_910b_cjb_dsv4flashint8_8_260723"
-FILE_PREFIX="dsv4_jk_ori"     # 输出文件名前缀
+LOG_SUBDIR="logs_20261217_dsv41"
+FILE_PREFIX="dsv4_"     # 输出文件名前缀
 
 # ── 压测结束后自动落盘（调用 to_csv.py）配置 ──
 #   RUN_TO_CSV=1 时，全部压测跑完自动整理成 result.csv + metadata.json 落到 NAS_DIR。
 #   flush_cache 直接用上面的 FLUSH_CACHE，无需再传；server/bench 框架用上面两个变量。
 RUN_TO_CSV=1
 NAS_DIR="/mnt/nas/benchmark_root"          # to_csv 落盘根目录（其下建时间戳目录）
-FRAMEWORK_VERSION="0.4.6"                   # server 框架版本 → test_runs.framework_version
-GPU_TYPE="910B4-64G"                        # 显卡型号 → test_runs.gpu_type（需在 gpu_memory_presets 内）
-LAUNCH_CMD="python -m sglang.launch_server --tp-size 8"   # server 启动命令 → test_runs.launch_cmd
+FRAMEWORK_VERSION="0.33.0"                   # server 框架版本 → test_runs.framework_version
+GPU_TYPE="H20-141G"                        # 显卡型号 → test_runs.gpu_type（需在 gpu_memory_presets 内）
+# 启动命令里含 JSON（带双引号），必须整体用单引号包住，否则 bash 会把 JSON 里的引号吃掉
+LAUNCH_CMD='vllm serve /mnt/data/nas/DeepSeek-V4.1-Flash-1214 --host 0.0.0.0 --port 9000 --served-model-name DeepSeek-V4.1-Flash-1214 --tokenizer-mode deepseek_v41 --engram-config {"cpu_offload":true} --mm-encoder-tp-mode data --tensor-parallel-size 8 --enable-expert-parallel --gpu-memory-utilization 0.8 --max-model-len 327680 --max-num-seqs 16 --max-num-batched-tokens 4096 --enable-scale-out --enable-auto-tool-choice --reasoning-parser deepseek_v41 --tool-call-parser deepseek_v41 --enable-prompt-tokens-details --enable-force-include-usage --enable-per-request-metrics --enable-server-load-tracking --kv-cache-metrics --kv-cache-metrics-sample 0.01 --per-request-spec-decode-metrics summary --speculative-config {"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":true} --kv-events-config {"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5600"} --kv-transfer-config {"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"cache_prefix":"dsv41-flash-1214"}}'   # server 启动命令 → test_runs.launch_cmd
 # 以下三项**正常都留空**：参数量 / 权重占用 / 权重精度全部由模型 config.json 推导
 # （量化 checkpoint 会正确识别成 fp8/int4 等）。填了以填的为准，与推导值不符时 to_csv 会告警。
-MODEL_PARAMS_B=""                           # 参数量，单位 B（7B 模型填 7.62）→ test_runs.model_params_b
+MODEL_PARAMS_B="510"                           # 参数量，单位 B（7B 模型填 7.62）→ test_runs.model_params_b
 MODEL_WEIGHT_GB=""                          # 权重实际占用，单位 GiB → test_runs.model_weight_gb
 MODEL_DTYPE=""                              # 权重精度：bf16|fp16|fp8|int8|int4|fp4 → test_runs.model_dtype
 # 模型 config.json 路径。**留空即自动取 "$TOKENIZER/config.json"**——随机数据集压测
@@ -127,21 +130,23 @@ MODEL_CONFIG=""                             # 例：/models/GLM-4.5/config.json
 BENCH_CMD=""
 
 # 并发数
-declare -a max_concurrency=(1 8 16 32 64 128 192 256 328 512)
+declare -a max_concurrency=(1 2 4 8 16 24 32 48 64)
 # 并发数 → 输入长度列表
 declare -A input_length_map=(
-    [1]="1024 2048 4096 8192 16384 32768 65536 128000 256000"
-    [2]="1024 2048 4096 8192 16384 32768 65536 128000 256000"
-    [4]="1024 2048 4096 8192 16384 32768 65536 128000 256000"
-    [8]="1024 2048 4096 8192 16384 32768 65536 128000 256000"
-    [16]="1024 2048 4096 8192 16384 32768 65536 128000 256000"
-    [32]="1024 2048 4096 8192 16384 32768 65536 128000 256000"
-    [64]="1024 2048 4096 8192 16384 32768 65536 128000 256000"
-    [128]="1024 2048 4096 8192 16384 32768 65536 128000 256000"
-    [192]="1024 2048 4096 8192 16384 32768 65536 128000 256000"
-    [256]="1024 2048 4096 8192 16384 32768 65536 128000 256000"
-    [328]="1024 2048 4096 8192 16384 32768 65536 128000 256000"
-    [512]="1024 2048 4096 8192 16384 32768 65536 128000 256000"
+    [1]="8192 16384 32768 65536 81920 102400"
+    [2]="8192 16384 32768 65536 81920 102400"
+    [4]="8192 16384 32768 65536 81920 102400"
+    [8]="8192 16384 32768 65536 81920 102400"
+    [16]="8192 16384 32768 65536 81920 102400"
+    [24]="8192 16384 32768 65536 81920 102400"
+    [32]="8192 16384 32768 65536 81920 102400"
+    [48]="8192 16384 32768 65536 81920 102400"
+    [64]="8192 16384 32768 65536 81920 102400"
+    [128]="8192 16384 32768 65536 81920 102400"
+    [192]="8192 16384 32768 65536 81920 102400"
+    [256]="8192 16384 32768 65536 81920 102400"
+    [328]="8192 16384 32768 65536 81920 102400"
+    [512]="8192 16384 32768 65536 81920 102400"
 )
 # └────────────────────────────────────────────────────────────────────────┘
 
